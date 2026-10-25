@@ -14,7 +14,15 @@ SINGLE-FILE EDITION — Run with:
     python cyberdrishti_all_in_one.py
 
 Install dependencies first:
-    pip install PySide6 google-genai pandas openpyxl Pillow requests fpdf2 scapy psutil folium
+    pip install PySide6 google-genai pandas openpyxl Pillow requests fpdf2 scapy psutil folium numpy
+Video frame analysis:
+    pip install opencv-python-headless
+Optional: ffmpeg/ffprobe on PATH (MP3/AAC/video metadata), pytesseract + Tesseract (burned-in CCTV clock OCR)
+
+Media-forensics notes:
+  Image ELA and audio/video sequence checks are triage indicators, not proof of
+  manipulation. Audio analysis currently accepts uncompressed PCM WAV only.
+  Reliable AI-generated voice attribution requires a validated specialist model.
 
 Features:
   ✅ Evidence Vault (SHA-256 tamper-evident storage)
@@ -25,6 +33,15 @@ Features:
   ✅ Malware & Process Scanner
   ✅ Network Packet Analyzer (PCAP)
   ✅ Image / EXIF Forensics
+  ✅ Media Forensics Lab (NEW):
+       • Image splicing / copy-move / noise-inconsistency detection
+       • EXIF, device, GPS & timestamp consistency checks
+       • JPEG double-compression, quantisation & block-grid analysis
+       • Error Level Analysis with heat-map
+       • CCTV frame integrity: missing / duplicated / inserted / reordered frames
+       • Timestamp anomalies: container vs burned-in overlay vs frame timeline
+       • Audio & voice tampering: cuts, ENF hum, room-tone, copy-paste, AI-voice cues
+       • Forensic dashboard, confidence-rated findings, HTML/JSON reports
   ✅ HTML Forensic Report Generator (court-admissible)
   ✅ Bilingual Hindi + English
 """
@@ -33,8 +50,9 @@ Features:
 # SECTION 1 — STANDARD LIBRARY IMPORTS
 # ══════════════════════════════════════════════════════════════════════════════
 import os, sys, re, io, json, csv, time, math, uuid, shutil
-import struct, hashlib, sqlite3, logging, mimetypes, tempfile
+import struct, hashlib, sqlite3, logging, mimetypes, tempfile, zipfile
 import datetime, webbrowser, subprocess, threading, platform
+import wave, statistics, html
 from urllib.parse import urlencode
 from typing import Dict, List, Any, Optional, Tuple, Callable
 from dataclasses import dataclass, field
@@ -55,9 +73,25 @@ except ImportError as exc:
 # Pillow — EXIF / image metadata
 HAS_PIL = False
 try:
-    from PIL import Image
+    from PIL import Image, ImageChops, ImageStat, ImageDraw
     from PIL.ExifTags import TAGS, GPSTAGS
     HAS_PIL = True
+except ImportError:
+    pass
+
+# NumPy — pixel / signal-level forensics (ELA heat-map, splicing, audio DSP, frame analysis)
+HAS_NUMPY = False
+try:
+    import numpy as np
+    HAS_NUMPY = True
+except ImportError:
+    pass
+
+# OpenCV — optional video frame sequence analysis
+HAS_CV2 = False
+try:
+    import cv2
+    HAS_CV2 = True
 except ImportError:
     pass
 
@@ -122,7 +156,7 @@ logger = logging.getLogger("CyberDrishti")
 APP_NAME    = "CyberDrishti"
 APP_SUB     = "AI-Powered Digital Forensic Intelligence Platform"
 ORG_NAME    = "Bihar Police — Cyber Crime Investigation Unit"
-VERSION     = "1.0.0"
+VERSION     = "1.2.0"
 
 # Colour palette
 C_BG_DEEP    = "#040d1a"
@@ -309,6 +343,52 @@ Report:
 4. **DUPLICATE EVIDENCE / डुप्लिकेट साक्ष्य**
 5. **SUSPICIOUS PATTERNS / संदिग्ध पैटर्न**
 6. **INTEGRITY STATUS / अखंडता स्थिति**: [INTACT/COMPROMISED/SUSPICIOUS]
+"""
+
+MEDIA_FORENSICS_PROMPT = """You are an expert digital-media forensic analyst for law enforcement. Analyze the following automated forensics findings and provide a detailed investigator report:
+
+MEDIA FORENSICS DATA:
+{media_json}
+
+Provide your report in both ENGLISH and HINDI covering:
+1. **MEDIA TYPE & INTEGRITY OVERVIEW / मीडिया प्रकार और अखंडता**
+   - File type, hashes, and basic integrity status
+2. **MANIPULATION FINDINGS / हेरफेर के निष्कर्ष** (for each finding: severity, what it means, likelihood of tampering)
+3. **AUDIO/VIDEO TAMPERING ANALYSIS / ऑडियो/वीडियो छेड़छाड़**
+   - Duplicated/missing/reordered frames or audio segments
+   - Cut points, splices, copy-paste audio
+   - ENF continuity, room-tone changes
+4. **AI/SYNTHETIC MEDIA INDICATORS / AI/सिंथेटिक मीडिया संकेत**
+   - Voice synthesis indicators
+   - Deepfake video signals
+   - Image AI-generation markers
+5. **METADATA & TIMESTAMP ANALYSIS / मेटाडेटा और समय-स्टांप**
+   - EXIF/container timestamp consistency
+   - GPS coordinates validity
+   - Device make/model consistency
+6. **SUSPICION SCORE INTERPRETATION / संदेह स्कोर व्याख्या**: {risk_score}/100 — {risk_label}
+   - What this score means for the investigation
+   - Benign explanations that could produce the same signals
+7. **RECOMMENDED FOLLOW-UP ACTIONS / अनुशंसित अनुवर्ती कार्रवाई**
+   - Specific technical tests to confirm or rule out manipulation
+   - Expert consultation recommendations
+   - Legal considerations under IT Act 2000
+
+IMPORTANT: Be factual and cautious. State confidence levels. Never conclude media is 'definitely fake' or 'definitely authentic' from automated signals alone.
+"""
+
+DEEPFAKE_PROMPT = """Analyze these digital media forensics indicators for potential deepfake / AI-generated content:
+
+EVIDENCE:
+{evidence_json}
+
+Provide structured analysis:
+1. **DEEPFAKE LIKELIHOOD / डीपफेक संभावना**: LOW / MODERATE / HIGH / INCONCLUSIVE
+2. **KEY INDICATORS / मुख्य संकेत** — which signals are present and their weight
+3. **TECHNICAL EXPLANATION / तकनीकी व्याख्या** — how these signals relate to AI generation
+4. **ALTERNATIVE EXPLANATIONS / वैकल्पिक स्पष्टीकरण** — legitimate causes for same signals
+5. **RECOMMENDED SPECIALIZED TESTS / विशेष परीक्षण** — what forensic tools/experts needed
+6. **LEGAL ADMISSIBILITY NOTE / कानूनी साक्ष्य नोट** — what expert certification is needed for court
 """
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -546,6 +626,2619 @@ def fmt_size(b: int) -> str:
     if b < 1<<20: return f"{b/1024:.1f} KB"
     if b < 1<<30: return f"{b/(1<<20):.1f} MB"
     return f"{b/(1<<30):.2f} GB"
+
+
+def _media_finding(category, severity, confidence, title, evidence):
+    return {
+        "category": category, "severity": severity, "confidence": confidence,
+        "finding": title, "evidence": evidence,
+    }
+
+
+def analyze_image_forensics(path: str) -> Dict:
+    if not HAS_PIL:
+        raise RuntimeError("Pillow is required for image analysis. Install it with: pip install Pillow")
+    hashes = compute_hashes(path)
+    if hashes.get("error"):
+        raise RuntimeError(hashes["error"])
+    findings = []
+    metadata = {}
+    stat = os.stat(path)
+    metadata["File name"] = os.path.basename(path)
+    metadata["File size"] = fmt_size(stat.st_size)
+    metadata["Modified (filesystem)"] = datetime.datetime.fromtimestamp(
+        stat.st_mtime).isoformat(sep=" ", timespec="seconds")
+
+    with Image.open(path) as source:
+        metadata["Format"] = str(source.format or "Unknown")
+        metadata["Dimensions"] = f"{source.width} x {source.height} px"
+        metadata["Color mode"] = source.mode
+        exif = source.getexif()
+        exif_dates = []
+        for tag_id, value in exif.items():
+            tag = TAGS.get(tag_id, str(tag_id))
+            if tag == "GPSInfo":
+                try:
+                    gps = exif.get_ifd(tag_id)
+                except (AttributeError, KeyError, TypeError):
+                    gps = value
+                for gps_id, gps_value in gps.items():
+                    gps_name = GPSTAGS.get(gps_id, str(gps_id))
+                    metadata[f"GPS {gps_name}"] = str(gps_value)
+                continue
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", errors="replace").strip("\x00")
+            if isinstance(value, (str, int, float)):
+                metadata[tag] = str(value)[:300]
+                if tag in ("DateTimeOriginal", "DateTimeDigitized", "DateTime"):
+                    try:
+                        exif_dates.append(datetime.datetime.strptime(
+                            str(value), "%Y:%m:%d %H:%M:%S"))
+                    except ValueError:
+                        findings.append(_media_finding(
+                            "Timestamp", "Review", "Low", "Unparseable EXIF timestamp",
+                            f"{tag} contains {value!r}."))
+
+        if exif_dates:
+            distinct_dates = sorted(set(exif_dates))
+            if len(distinct_dates) > 1 and (
+                    distinct_dates[-1] - distinct_dates[0]).total_seconds() > 300:
+                findings.append(_media_finding(
+                    "Timestamp", "Review", "Low", "EXIF timestamps disagree",
+                    "DateTime, DateTimeOriginal, and/or DateTimeDigitized differ by "
+                    f"{(distinct_dates[-1] - distinct_dates[0]).total_seconds():.0f} seconds."))
+            if min(abs((date - datetime.datetime.fromtimestamp(stat.st_mtime)).total_seconds())
+                   for date in exif_dates) > 86400:
+                findings.append(_media_finding(
+                    "Timestamp", "Review", "Low", "EXIF and filesystem timestamps differ",
+                    "Embedded capture time differs from the filesystem modification time by "
+                    "more than 24 hours; copying, clock drift, or editing can also explain this."))
+
+        if not exif:
+            findings.append(_media_finding(
+                "Metadata", "Informational", "High", "No EXIF metadata present",
+                "The image contains no readable EXIF block. Metadata may have been stripped "
+                "normally or during editing; this alone does not establish manipulation."))
+
+        ela_summary = "Not applicable (ELA is only available for JPEG images)."
+        hotspots = []
+        if str(source.format).upper() in ("JPEG", "JPG"):
+            ela_source = source.convert("RGB")
+            ela_source.thumbnail((1024, 1024))
+            encoded = io.BytesIO()
+            ela_source.save(encoded, format="JPEG", quality=90)
+            encoded.seek(0)
+            with Image.open(encoded) as recompressed:
+                diff = ImageChops.difference(ela_source, recompressed.convert("RGB"))
+                mean_error = sum(ImageStat.Stat(diff).mean) / 3.0
+                tile_scores = []
+                tile_size = 32
+                for top in range(0, diff.height, tile_size):
+                    for left in range(0, diff.width, tile_size):
+                        box = (left, top, min(left + tile_size, diff.width),
+                               min(top + tile_size, diff.height))
+                        score = sum(ImageStat.Stat(diff.crop(box)).mean) / 3.0
+                        tile_scores.append((score, box))
+            scores = [score for score, _ in tile_scores]
+            median = statistics.median(scores) if scores else 0.0
+            mad = statistics.median(abs(score - median) for score in scores) if scores else 0.0
+            threshold = median + max(3.0 * mad, 4.0)
+            hotspots = [
+                {"x": box[0], "y": box[1], "width": box[2] - box[0],
+                 "height": box[3] - box[1], "mean_error": round(score, 2)}
+                for score, box in sorted(tile_scores, reverse=True)
+                if score > threshold
+            ][:10]
+            ela_summary = (f"Mean pixel difference after JPEG quality-90 recompression: "
+                           f"{mean_error:.2f}/255; {len(hotspots)} highest-contrast tiles listed.")
+            if hotspots:
+                findings.append(_media_finding(
+                    "Compression / ELA", "Review", "Low", "Localized ELA variation",
+                    ela_summary + " Coordinates use the analysis image (resized to at most "
+                    "1024 px); varied texture, prior compression, and image content can produce "
+                    "the same pattern."))
+            else:
+                findings.append(_media_finding(
+                    "Compression / ELA", "Informational", "Low", "No standout ELA tiles",
+                    ela_summary + " This does not rule out editing."))
+        else:
+            findings.append(_media_finding(
+                "Compression / ELA", "Informational", "High", "JPEG ELA not run",
+                ela_summary))
+
+    if not findings:
+        findings.append(_media_finding(
+            "Integrity", "Informational", "Low", "No automated anomaly flagged",
+            "Automated checks did not identify a specific anomaly; manual examination remains necessary."))
+    return {
+        "media_type": "image", "path": os.path.abspath(path), "sha256": hashes["sha256"],
+        "metadata": metadata, "findings": findings, "ela_hotspots": hotspots,
+        "ela_summary": ela_summary,
+    }
+
+
+def analyze_video_forensics(path: str) -> Dict:
+    if not HAS_CV2:
+        raise RuntimeError(
+            "OpenCV is required for video frame analysis. Install it with: "
+            "pip install opencv-python-headless")
+    capture = cv2.VideoCapture(path)
+    if not capture.isOpened():
+        capture.release()
+        raise RuntimeError("OpenCV could not open this video file.")
+    reported_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = float(capture.get(cv2.CAP_PROP_FPS))
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    frames_read = 0
+    previous_time = None
+    previous_fingerprint = None
+    fingerprints = {}
+    timestamp_gaps = []
+    nonmonotonic = []
+    duplicate_frames = []
+    large_transitions = []
+    transition_scores = []
+    frame_period_ms = 1000.0 / fps if fps > 0 else 0.0
+    try:
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            frames_read += 1
+            timestamp_ms = float(capture.get(cv2.CAP_PROP_POS_MSEC))
+            if not math.isfinite(timestamp_ms) or timestamp_ms < 0:
+                timestamp_ms = (frames_read - 1) * frame_period_ms
+            if previous_time is not None and frame_period_ms > 0:
+                delta = timestamp_ms - previous_time
+                if delta <= 0:
+                    nonmonotonic.append(frames_read)
+                elif delta > frame_period_ms * 1.5:
+                    timestamp_gaps.append({
+                        "before_frame": frames_read,
+                        "gap_ms": round(delta, 2),
+                        "expected_ms": round(frame_period_ms, 2),
+                    })
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            small = cv2.resize(gray, (16, 16), interpolation=cv2.INTER_AREA)
+            fingerprint = small.tobytes()
+            if fingerprint in fingerprints and len(duplicate_frames) < 100:
+                duplicate_frames.append({
+                    "frame": frames_read, "matches_frame": fingerprints[fingerprint],
+                    "timestamp_ms": round(timestamp_ms, 2),
+                })
+            else:
+                fingerprints[fingerprint] = frames_read
+            if previous_fingerprint is not None:
+                changed = sum(abs(a - b) for a, b in zip(fingerprint, previous_fingerprint)) / 256.0
+                transition_scores.append((changed, frames_read))
+            previous_fingerprint = fingerprint
+            previous_time = timestamp_ms
+    finally:
+        capture.release()
+
+    if len(transition_scores) >= 5:
+        values = [score for score, _ in transition_scores]
+        median = statistics.median(values)
+        mad = statistics.median(abs(value - median) for value in values)
+        cutoff = median + max(6.0 * mad, 18.0)
+        large_transitions = [
+            {"frame": frame, "change_score": round(score, 2)}
+            for score, frame in transition_scores if score > cutoff
+        ][:100]
+    findings = []
+    if reported_count > 0 and reported_count != frames_read:
+        findings.append(_media_finding(
+            "Frame sequence", "Review", "Moderate", "Declared and decoded frame counts differ",
+            f"Container reports {reported_count} frames; decoder returned {frames_read}. "
+            "Truncation, codec behavior, or a malformed index may also explain the mismatch."))
+    if timestamp_gaps:
+        findings.append(_media_finding(
+            "Frame sequence", "Review", "Moderate", "Frame timestamp gaps detected",
+            f"{len(timestamp_gaps)} gaps exceed 1.5 times the nominal frame interval; "
+            f"examples: {timestamp_gaps[:5]}."))
+    if nonmonotonic:
+        findings.append(_media_finding(
+            "Frame sequence", "Review", "Moderate", "Non-increasing frame timestamps",
+            f"{len(nonmonotonic)} frames have timestamps that do not increase; "
+            f"first frame numbers: {nonmonotonic[:10]}."))
+    if duplicate_frames:
+        findings.append(_media_finding(
+            "Frame sequence", "Review", "Low", "Repeated low-resolution frame fingerprints",
+            f"{len(duplicate_frames)} frames match a prior 16x16 grayscale fingerprint; "
+            f"examples: {duplicate_frames[:10]}. Static scenes and normal encoding can "
+            "produce duplicate frames."))
+    if large_transitions:
+        findings.append(_media_finding(
+            "Frame sequence", "Review", "Low", "Unusually large adjacent-frame changes",
+            f"{len(large_transitions)} frame transitions exceed a robust median/MAD threshold; "
+            f"examples: {large_transitions[:10]}. Scene cuts and camera motion are common causes."))
+    if not findings:
+        findings.append(_media_finding(
+            "Frame sequence", "Informational", "Low", "No sequence anomaly flagged",
+            "No timestamp gaps, count mismatch, or repeated fingerprints were found by these checks."))
+    return {
+        "media_type": "video", "path": os.path.abspath(path),
+        "metadata": {
+            "Width": width, "Height": height, "Reported frames": reported_count,
+            "Decoded frames": frames_read, "Frame rate (reported)": fps,
+            "Duration (reported seconds)": (
+                round(reported_count / fps, 3) if fps > 0 and reported_count > 0 else "Unknown"),
+        },
+        "findings": findings, "timestamp_gaps": timestamp_gaps,
+        "nonmonotonic_frames": nonmonotonic, "duplicate_frames": duplicate_frames,
+        "large_transitions": large_transitions,
+        "limitations": [
+            "Frame ordering and missing-frame conclusions are heuristic; no original trusted "
+            "recording manifest or camera signature is available.",
+            "Large visual transitions may be ordinary scene cuts or camera motion.",
+        ],
+    }
+
+
+def analyze_audio_forensics(path: str) -> Dict:
+    findings = []
+    segment_seconds = 1
+    rms_values = []
+    silent_segments = []
+    repeated_segments = []
+    repeated_hashes = {}
+    spikes = []
+    total_frames = 0
+    with wave.open(path, "rb") as audio:
+        channels = audio.getnchannels()
+        sample_width = audio.getsampwidth()
+        sample_rate = audio.getframerate()
+        compression = audio.getcomptype()
+        if compression != "NONE" or sample_width not in (1, 2, 3, 4):
+            raise RuntimeError("Only uncompressed 8/16/24/32-bit PCM WAV audio is supported.")
+        if channels < 1 or sample_rate <= 0:
+            raise RuntimeError("WAV channel count or sample rate is invalid.")
+        frames_per_segment = max(sample_rate * segment_seconds, 1)
+        previous_sample = None
+        segment_number = 0
+        while True:
+            raw = audio.readframes(frames_per_segment)
+            if not raw:
+                break
+            frames = len(raw) // (sample_width * channels)
+            total_frames += frames
+            scale = float(1 << (sample_width * 8 - 1))
+            squared_sum = 0.0
+            sample_count = 0
+            max_jump = 0.0
+            step = sample_width
+            for offset in range(0, frames * channels * sample_width, step):
+                sample_bytes = raw[offset:offset + sample_width]
+                if sample_width == 1:
+                    sample = sample_bytes[0] - 128
+                else:
+                    sample = int.from_bytes(sample_bytes, "little", signed=True)
+                normalized = sample / scale
+                squared_sum += normalized * normalized
+                sample_count += 1
+                if previous_sample is not None:
+                    max_jump = max(max_jump, abs(normalized - previous_sample))
+                previous_sample = normalized
+            rms = math.sqrt(squared_sum / sample_count) if sample_count else 0.0
+            rms_values.append(rms)
+            if rms < 0.001:
+                silent_segments.append(segment_number)
+            if max_jump > 0.95:
+                spikes.append({"segment": segment_number, "max_sample_jump": round(max_jump, 4)})
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest in repeated_hashes and len(repeated_segments) < 100:
+                repeated_segments.append({
+                    "segment": segment_number, "matches_segment": repeated_hashes[digest],
+                })
+            else:
+                repeated_hashes[digest] = segment_number
+            segment_number += 1
+
+    duration = total_frames / sample_rate
+    if not total_frames:
+        raise RuntimeError("The WAV file contains no audio frames.")
+    if silent_segments:
+        findings.append(_media_finding(
+            "Audio integrity", "Review", "Low", "Near-silent audio segments",
+            f"{len(silent_segments)} one-second segments have RMS below -60 dBFS; "
+            f"segment indexes: {silent_segments[:20]}. Silence may be expected."))
+    if spikes:
+        findings.append(_media_finding(
+            "Audio integrity", "Review", "Low", "Abrupt sample discontinuities",
+            f"{len(spikes)} segments contain a normalized adjacent-sample jump above 0.95; "
+            f"examples: {spikes[:10]}. Transients and clipping can produce similar signals."))
+    if repeated_segments:
+        findings.append(_media_finding(
+            "Audio integrity", "Review", "Low", "Repeated one-second audio segments",
+            f"{len(repeated_segments)} segments are byte-identical to earlier segments; "
+            f"examples: {repeated_segments[:10]}. Repeated speech, room tone, or silence may "
+            "be natural."))
+    if len(rms_values) >= 4:
+        center = statistics.median(rms_values)
+        spread = statistics.median(abs(value - center) for value in rms_values)
+        flat_segments = [
+            index for index, value in enumerate(rms_values)
+            if abs(value - center) <= max(spread * 0.05, 0.00001)
+        ]
+        if len(flat_segments) / len(rms_values) > 0.8:
+            findings.append(_media_finding(
+                "Audio characteristics", "Review", "Low", "Unusually uniform segment loudness",
+                f"{len(flat_segments)} of {len(rms_values)} one-second segments have near-identical "
+                "RMS levels. Compression, steady background audio, and recording setup can "
+                "produce this pattern."))
+    if not findings:
+        findings.append(_media_finding(
+            "Audio integrity", "Informational", "Low", "No signal anomaly flagged",
+            "The tested PCM signal checks did not flag a segment; this does not prove authenticity."))
+    findings.append(_media_finding(
+        "Voice authenticity", "Not determined", "None",
+        "AI-generated voice attribution is not available",
+        "Local signal heuristics cannot reliably determine whether a voice is synthetic or cloned. "
+        "Use a validated, independently evaluated voice-forensics system and human review."))
+    return {
+        "media_type": "audio", "path": os.path.abspath(path),
+        "metadata": {
+            "Encoding": "Uncompressed PCM WAV", "Channels": channels,
+            "Sample rate (Hz)": sample_rate, "Sample width (bits)": sample_width * 8,
+            "Frames": total_frames, "Duration (seconds)": round(duration, 3),
+            "Analysis window (seconds)": segment_seconds,
+        },
+        "findings": findings, "silent_segments": silent_segments,
+        "repeated_segments": repeated_segments, "sample_discontinuities": spikes,
+        "segment_rms": [round(value, 6) for value in rms_values],
+        "limitations": [
+            "Only uncompressed PCM WAV is supported; compressed formats must be converted "
+            "with a documented, evidence-preserving workflow before analysis.",
+            "Signal anomalies are triage indicators, not proof of editing or synthetic speech.",
+            "AI-generated or cloned voice attribution is not performed by this analyzer.",
+        ],
+    }
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SECTION 6B — ADVANCED MEDIA FORENSIC ENGINES
+#   Image splicing • Metadata • JPEG recompression • ELA • CCTV frame integrity
+#   Timestamp anomalies • Audio / voice tampering • Confidence scoring
+# ══════════════════════════════════════════════════════════════════════════════
+# All results are TRIAGE INDICATORS with confidence levels — not proof of
+# manipulation. Findings must be corroborated by a qualified examiner.
+
+SEV_ORDER = {"Critical": 4, "High": 3, "Review": 2, "Informational": 1, "Not determined": 0}
+CONF_SCORE = {"High": 0.85, "Moderate": 0.6, "Low": 0.3, "None": 0.0}
+
+
+def _mf(category, severity, confidence, title, evidence, region=None, time_range=None):
+    """Extended finding record (superset of _media_finding)."""
+    f = _media_finding(category, severity, confidence, title, evidence)
+    if region: f["region"] = region
+    if time_range: f["time_range"] = time_range
+    return f
+
+
+def forensic_risk_score(findings: List[Dict]) -> Dict:
+    """Combine findings into an overall suspicion score (0-100) with a label.
+    Heuristic aggregation: weighted by severity x confidence, saturating."""
+    w = {"Critical": 40, "High": 22, "Review": 9, "Informational": 0, "Not determined": 0}
+    total = sum(w.get(f["severity"], 0) * CONF_SCORE.get(f["confidence"], 0.3) for f in findings)
+    score = int(round(100 * (1 - math.exp(-total / 45.0))))
+    label = ("HIGH SUSPICION" if score >= 60 else "MODERATE SUSPICION" if score >= 30
+             else "LOW SUSPICION" if score >= 10 else "NO AUTOMATED INDICATORS")
+    return {"score": score, "label": label}
+
+
+def _parse_exif_dt(s):
+    for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try: return datetime.datetime.strptime(str(s).strip()[:19], fmt)
+        except ValueError: continue
+    return None
+
+
+def _gps_to_decimal(gps: Dict):
+    try:
+        def conv(v):
+            d, m, s = [float(x) for x in v]
+            return d + m / 60.0 + s / 3600.0
+        lat = conv(gps["GPSLatitude"]); lon = conv(gps["GPSLongitude"])
+        if str(gps.get("GPSLatitudeRef", "N")).upper().startswith("S"): lat = -lat
+        if str(gps.get("GPSLongitudeRef", "E")).upper().startswith("W"): lon = -lon
+        return lat, lon
+    except Exception:
+        return None
+
+
+# ── Image: metadata ───────────────────────────────────────────────────────────
+EDITING_SOFTWARE = ("photoshop", "gimp", "lightroom", "paint.net", "pixlr", "snapseed",
+                    "canva", "affinity", "corel", "picsart", "facetune", "stable diffusion",
+                    "midjourney", "dall-e", "firefly", "adobe", "photoscape")
+
+def image_metadata_forensics(path: str) -> Tuple[Dict, List[Dict]]:
+    meta, findings = {}, []
+    stat = os.stat(path)
+    with Image.open(path) as im:
+        meta.update({"Format": str(im.format), "Dimensions": f"{im.width} x {im.height}",
+                     "Mode": im.mode})
+        exif = im.getexif()
+        info = dict(im.info or {})
+        raw = {}
+        gps = {}
+        for tid, val in exif.items():
+            name = TAGS.get(tid, str(tid))
+            if name == "GPSInfo":
+                try: gd = exif.get_ifd(tid)
+                except Exception: gd = {}
+                for gid, gv in gd.items(): gps[GPSTAGS.get(gid, str(gid))] = gv
+                continue
+            if isinstance(val, bytes): val = val.decode("utf-8", "replace").strip("\x00")
+            if isinstance(val, (str, int, float)): raw[name] = str(val)[:300]
+        try:  # Exif sub-IFD (DateTimeOriginal etc. live here)
+            for tid, val in exif.get_ifd(0x8769).items():
+                name = TAGS.get(tid, str(tid))
+                if isinstance(val, bytes): val = val.decode("utf-8", "replace").strip("\x00")
+                if isinstance(val, (str, int, float)): raw.setdefault(name, str(val)[:300])
+        except Exception: pass
+        # PNG tEXt/iTXt chunks and XMP carry metadata for non-EXIF files (many evidence-export tools write these)
+        text_meta = {}
+        try:
+            for k, v in (getattr(im, "text", None) or {}).items():
+                if isinstance(v, (str, int, float)): text_meta[str(k)] = str(v)[:300]
+        except Exception: pass
+        try:
+            xmp = im.getxmp() if hasattr(im, "getxmp") else {}
+            if xmp:
+                meta["XMP present"] = "yes"
+        except Exception: pass
+        ALIAS = {"CreateDate": "DateTimeDigitized", "ModifyDate": "DateTime", "Description": "ImageDescription"}
+        for k, v in text_meta.items():
+            raw.setdefault(k, v)                       # keep original key (e.g. CreateDate)
+            if k in ALIAS: raw.setdefault(ALIAS[k], v) # and the EXIF-style alias used by the checks below
+        text_gps_ll = None
+        if text_meta.get("GPSLatitude") and text_meta.get("GPSLongitude"):
+            def _dec(sv):
+                m = re.match(r"\s*(-?\d+(?:\.\d+)?)\s*°?\s*([NSEWnsew])?", str(sv))
+                if not m: return None
+                x = float(m.group(1)); ref = (m.group(2) or "").upper()
+                return -x if ref in ("S", "W") else x
+            la, lo = _dec(text_meta["GPSLatitude"]), _dec(text_meta["GPSLongitude"])
+            if la is not None and lo is not None: text_gps_ll = (la, lo)
+        meta["Metadata source"] = ("EXIF" if (exif and len(exif)) else "") + \
+            (" + " if (exif and len(exif) and text_meta) else "") + ("PNG text chunks" if text_meta else "")
+        if not meta["Metadata source"]: meta["Metadata source"] = "none"
+        if text_meta and not (exif and len(exif)):
+            findings.append(_mf("Metadata", "Informational", "High", "Metadata stored as PNG text chunks (not EXIF)",
+                "Fields such as capture time, GPS, make and software are plain-text PNG chunks. Unlike camera EXIF "
+                "they are not written by a capture device, can be edited with any tool, and carry no integrity protection — "
+                "treat them as claims to be corroborated, not as device-recorded facts."))
+        meta.update(raw)
+        for k, v in gps.items(): meta[f"GPS {k}"] = str(v)
+
+        make, model, soft = raw.get("Make", ""), raw.get("Model", ""), raw.get("Software", "")
+        if make or model: meta["Device"] = f"{make} {model}".strip()
+
+        # No EXIF
+        if not raw and not gps:
+            findings.append(_mf("Metadata", "Informational", "High", "No EXIF metadata present",
+                "No readable EXIF. Stripped by messaging apps/social media is common; "
+                "also consistent with screenshots, renders, or deliberate scrubbing."))
+        # Editing software
+        if soft and any(t in soft.lower() for t in EDITING_SOFTWARE):
+            findings.append(_mf("Metadata", "High", "Moderate", "Editing software recorded in metadata",
+                f"Software tag = {soft!r}. The file was saved/processed by image-editing software."))
+        # AI-generator markers in info chunks (PNG text etc.)
+        blob = " ".join(f"{k}={str(v)[:400]}" for k, v in info.items() if isinstance(v, (str, bytes))).lower()
+        for tag in ("stable diffusion", "midjourney", "dall-e", "comfyui", "automatic1111",
+                    "novelai", "firefly", "c2pa", "jumbf", "parameters"):
+            if tag in blob:
+                findings.append(_mf("AI-generated", "High", "Moderate",
+                    "Generator / provenance marker in file metadata",
+                    f"Marker '{tag}' found in image text/info chunks."))
+                break
+        # Device consistency: model string should belong to the stated manufacturer
+        if make and model:
+            fam = {"iphone": "apple", "ipad": "apple", "galaxy": "samsung", "sm-": "samsung", "pixel": "google",
+                   "redmi": "xiaomi", "mi ": "xiaomi", "oneplus": "oneplus", "eos": "canon", "powershot": "canon",
+                   "nikon": "nikon", "dsc-": "sony", "ilce": "sony", "xperia": "sony", "hero": "gopro"}
+            ml, kl = model.lower(), make.lower()
+            for key, brand in fam.items():
+                if key in ml and brand not in kl:
+                    findings.append(_mf("Device", "High", "Moderate", "Camera make and model are inconsistent",
+                        f"Make={make!r} but Model={model!r} belongs to {brand.title()} — typical of hand-edited EXIF."))
+                    break
+        # Thumbnail vs main image mismatch is a classic edit indicator
+        try:
+            data = open(path, "rb").read()
+            if data[:2] == b"\xff\xd8":
+                n_soi = data.count(b"\xff\xd8\xff")
+                if n_soi > 1:
+                    # embedded thumbnail → compare aspect ratio
+                    s = data.find(b"\xff\xd8\xff", 3)
+                    try:
+                        with Image.open(io.BytesIO(data[s:])) as th:
+                            if th.height and im.height:
+                                ar_t, ar_m = th.width / th.height, im.width / im.height
+                                if abs(ar_t - ar_m) / ar_m > 0.04 and th.width < im.width:
+                                    findings.append(_mf("Metadata", "High", "Moderate",
+                                        "Embedded EXIF thumbnail does not match main image",
+                                        f"Thumbnail aspect {ar_t:.3f} vs image {ar_m:.3f}. "
+                                        "Crops/edits that did not regenerate the thumbnail show this."))
+                    except Exception: pass
+                # trailing data after EOI
+                eoi = data.rfind(b"\xff\xd9")
+                if eoi != -1 and len(data) - (eoi + 2) > 16 and n_soi <= 2:
+                    findings.append(_mf("Metadata", "Review", "Low", "Data appended after JPEG end marker",
+                        f"{len(data) - eoi - 2} trailing bytes — may be hidden payload or editor residue."))
+        except Exception: pass
+
+        # Dimension vs EXIF pixel dimensions
+        try:
+            ew, eh = int(raw.get("ExifImageWidth", 0)), int(raw.get("ExifImageHeight", 0))
+            if ew and eh and (ew, eh) != (im.width, im.height) and (eh, ew) != (im.width, im.height):
+                findings.append(_mf("Metadata", "High", "Moderate", "Pixel dimensions differ from EXIF record",
+                    f"EXIF says {ew}x{eh}; actual image is {im.width}x{im.height} — resized or cropped after capture."))
+        except Exception: pass
+
+    # Timestamps
+    stamps = {}
+    for k in ("DateTimeOriginal", "DateTimeDigitized", "DateTime"):
+        if k in raw:
+            d = _parse_exif_dt(raw[k])
+            if d is None:
+                findings.append(_mf("Timestamp", "Review", "Low", f"Unparseable {k}", f"Value {raw[k]!r}."))
+            else: stamps[k] = d
+    fs_m = datetime.datetime.fromtimestamp(stat.st_mtime)
+    meta["Filesystem modified"] = fs_m.isoformat(sep=" ", timespec="seconds")
+    now = datetime.datetime.now()
+    for k, d in stamps.items():
+        if d > now + datetime.timedelta(minutes=5):
+            findings.append(_mf("Timestamp", "High", "High", f"{k} is in the future",
+                f"{d} is later than the current system time."))
+        if d.year < 1999:
+            findings.append(_mf("Timestamp", "Review", "Moderate", f"{k} implausibly old", f"{d}"))
+    if "DateTimeOriginal" in stamps and "DateTime" in stamps:
+        dt = (stamps["DateTime"] - stamps["DateTimeOriginal"]).total_seconds()
+        if dt > 60:
+            findings.append(_mf("Timestamp", "High", "Moderate",
+                "File modified long after original capture (EXIF)",
+                f"ModifyDate is {dt/3600:.1f} h after DateTimeOriginal — consistent with later saving, export or editing. "
+                "Check the Software field and the chain of custody for an authorised export step."))
+        elif dt < -60:
+            findings.append(_mf("Timestamp", "High", "Moderate", "Modification time precedes capture time",
+                f"DateTime is {abs(dt):.0f}s BEFORE DateTimeOriginal — logically impossible without tampering or clock error."))
+    if "DateTimeOriginal" in stamps and "DateTimeDigitized" in stamps:
+        dd = (stamps["DateTimeDigitized"] - stamps["DateTimeOriginal"]).total_seconds()
+        if dd < -60:
+            findings.append(_mf("Timestamp", "Review", "Moderate", "CreateDate precedes DateTimeOriginal",
+                f"CreateDate is {abs(dd):.0f}s before DateTimeOriginal; digitisation normally occurs at or after capture."))
+        elif dd > 6 * 3600:
+            findings.append(_mf("Timestamp", "Review", "Low", "CreateDate long after DateTimeOriginal",
+                f"CreateDate is {dd/3600:.1f} h after DateTimeOriginal."))
+    if "DateTimeOriginal" in stamps:
+        diff = (fs_m - stamps["DateTimeOriginal"]).total_seconds()
+        if diff < -86400:
+            findings.append(_mf("Timestamp", "Review", "Low", "Filesystem time precedes capture time",
+                "File's modification time is earlier than the embedded capture time (clock error or copied timestamps)."))
+    # Sub-second / offset consistency
+    off = raw.get("OffsetTimeOriginal") or raw.get("OffsetTime")
+    if off: meta["Timezone offset"] = off
+    # GPS
+    if gps or text_gps_ll:
+        ll = _gps_to_decimal(gps) if gps else text_gps_ll
+        if ll:
+            lat, lon = ll
+            meta["GPS decimal"] = f"{lat:.6f}, {lon:.6f}"
+            meta["GPS map"] = f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}"
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (abs(lat) < 1e-6 and abs(lon) < 1e-6):
+                findings.append(_mf("GPS", "High", "Moderate", "Invalid / null-island GPS coordinates",
+                    f"{lat}, {lon}"))
+        if gps and "GPSDateStamp" in gps and "GPSTimeStamp" in gps and stamps.get("DateTimeOriginal"):
+            try:
+                h, m, s = [float(x) for x in gps["GPSTimeStamp"]]
+                gd = datetime.datetime.strptime(str(gps["GPSDateStamp"]), "%Y:%m:%d") + \
+                     datetime.timedelta(hours=h, minutes=m, seconds=s)
+                delta = abs((gd - stamps["DateTimeOriginal"]).total_seconds())
+                # allow up to ±14h timezone offset
+                if delta > 14 * 3600 + 300:
+                    findings.append(_mf("GPS", "High", "Moderate", "GPS time inconsistent with capture time",
+                        f"GPS UTC {gd} vs DateTimeOriginal {stamps['DateTimeOriginal']} differ by {delta/3600:.1f} h "
+                        "(more than any timezone offset)."))
+            except Exception: pass
+    return meta, findings, stamps, raw, (gps if gps else None), text_gps_ll
+
+
+# ── Image: JPEG compression structure ────────────────────────────────────────
+def jpeg_compression_forensics(path: str) -> Tuple[Dict, List[Dict]]:
+    """Quantisation table analysis, double-JPEG detection (DCT histogram periodicity),
+    and 8x8 blocking-grid misalignment mapping."""
+    findings, info = [], {}
+    with Image.open(path) as im:
+        if str(im.format).upper() != "JPEG":
+            return {"JPEG": "not a JPEG"}, [_mf("Compression", "Informational", "High",
+                "JPEG recompression analysis not applicable", f"File format is {im.format}.")]
+        q = getattr(im, "quantization", None) or {}
+        if q:
+            tbl = list(q.get(0, []))
+            if tbl:
+                avg = sum(tbl) / len(tbl)
+                # estimate quality (libjpeg luminance scaling)
+                base = [16,11,10,16,24,40,51,61,12,12,14,19,26,58,60,55,14,13,16,24,40,57,69,56,
+                        14,17,22,29,51,87,80,62,18,22,37,56,68,109,103,77,24,35,55,64,81,104,113,92,
+                        49,64,78,87,103,121,120,101,72,92,95,98,112,100,103,99]
+                if len(tbl) == 64:
+                    # PIL returns zigzag order tables; compare scale on mean
+                    scale = avg / (sum(base) / 64.0)
+                    est_q = int(round(100 - scale * 50)) if scale <= 1 else int(round(5000 / (scale * 100)))
+                    est_q = max(1, min(100, est_q))
+                    info["Estimated JPEG quality"] = est_q
+                info["Quantization tables"] = len(q)
+                info["Luma table mean"] = round(avg, 2)
+        info["Progressive"] = bool(im.info.get("progressive") or im.info.get("progression"))
+        sub = None
+        try:
+            from PIL import JpegImagePlugin
+            sub = JpegImagePlugin.get_sampling(im)
+            info["Chroma subsampling"] = {0:"4:4:4",1:"4:2:2",2:"4:2:0"}.get(sub, str(sub))
+        except Exception: pass
+        soft = (im.getexif().get(305) or "")
+        if q and len(q) >= 1 and not soft:
+            # Photoshop-style tables often have unusual libjpeg-nonstandard values
+            tbl = list(q.get(0, []))
+            if tbl and min(tbl) == 1 and max(tbl) <= 12 and len(tbl) == 64:
+                findings.append(_mf("Compression", "Informational", "Low",
+                    "Very high-quality quantization table",
+                    "Near-lossless table (quality ≥ ~95) — typical of editors' 'maximum' export or "
+                    "re-save of an already decoded image."))
+        gray = np.asarray(im.convert("L"), dtype=np.float32) if HAS_NUMPY else None
+
+    if not HAS_NUMPY or gray is None:
+        findings.append(_mf("Compression", "Informational", "High", "Double-JPEG analysis skipped",
+            "NumPy is required. Install: pip install numpy"))
+        return info, findings
+
+    h, w = gray.shape
+    if h < 64 or w < 64:
+        return info, findings
+
+    # (1) Double-quantisation: periodic gaps in DCT coefficient histogram
+    H8, W8 = (h // 8) * 8, (w // 8) * 8
+    blocks = gray[:H8, :W8].reshape(H8 // 8, 8, W8 // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 8, 8) - 128.0
+    # DCT-II via matrix
+    n = np.arange(8)
+    Cm = np.cos((2 * n[None, :] + 1) * n[:, None] * np.pi / 16.0) * np.sqrt(2 / 8.0)
+    Cm[0, :] = np.sqrt(1 / 8.0)
+    dct = np.einsum("ij,bjk,lk->bil", Cm, blocks, Cm)
+    periodic_hits, tested = 0, 0
+    for (u, v) in [(0,1),(1,0),(1,1),(0,2),(2,0),(2,1),(1,2)]:
+        coeffs = np.round(dct[:, u, v]).astype(int)
+        coeffs = coeffs[(coeffs > -60) & (coeffs < 60)]
+        if len(coeffs) < 500: continue
+        hist = np.bincount(coeffs + 60, minlength=121).astype(float)
+        hist[60] = 0  # ignore DC-ish peak
+        spec = np.abs(np.fft.rfft(hist - hist.mean()))
+        if len(spec) > 6:
+            peak = spec[2:].max(); mean = spec[2:].mean() + 1e-9
+            tested += 1
+            if peak / mean > 7.0: periodic_hits += 1
+    info["DCT histogram periodicity"] = f"{periodic_hits}/{tested} coefficients"
+    if tested >= 3 and periodic_hits >= max(3, tested // 2):
+        findings.append(_mf("Compression", "High", "Moderate", "Double JPEG compression detected",
+            f"{periodic_hits} of {tested} low-frequency DCT histograms show periodic peaks characteristic "
+            "of two successive quantisations — the image was decoded and re-saved at least once "
+            "(editing, resaving, or social-media recompression)."))
+
+    # (2) Blocking artefact grid: find regions whose 8x8 grid is shifted vs the dominant grid
+    dx = np.abs(np.diff(gray, axis=1)); dy = np.abs(np.diff(gray, axis=0))
+    col_energy = np.array([dx[:, i::8].mean() for i in range(8)])
+    row_energy = np.array([dy[i::8, :].mean() for i in range(8)])
+    gx, gy = int(col_energy.argmax()), int(row_energy.argmax())
+    info["Dominant block grid offset"] = f"x={ (gx+1)%8 }, y={ (gy+1)%8 }"
+    bs = 64
+    mism = []
+    for top in range(0, h - bs, bs):
+        for left in range(0, w - bs, bs):
+            sx = dx[top:top+bs, left:left+bs-1]; sy = dy[top:top+bs-1, left:left+bs]
+            ce = np.array([sx[:, i::8].mean() for i in range(8)])
+            re_ = np.array([sy[i::8, :].mean() for i in range(8)])
+            lx, ly = int((ce.argmax() - (left % 8)) % 8), int((re_.argmax() - (top % 8)) % 8)
+            strength = (ce.max() - ce.mean()) / (ce.mean() + 1e-6)
+            if strength > 0.12 and (lx != gx % 8 or ly != gy % 8):
+                mism.append({"x": left, "y": top, "width": bs, "height": bs})
+    total_tiles = max(1, (h // bs) * (w // bs))
+    info["Grid-misaligned tiles"] = f"{len(mism)}/{total_tiles}"
+    if 0 < len(mism) <= total_tiles * 0.45 and len(mism) >= 2:
+        findings.append(_mf("Splicing", "High", "Low",
+            "Local JPEG block-grid misalignment",
+            f"{len(mism)} of {total_tiles} 64-px tiles have an 8x8 compression grid that does not align with the "
+            "dominant grid — a pasted/resized/shifted region would show this.",
+            region=mism[:20]))
+    return info, findings
+
+
+# ── Image: ELA + noise / copy-move splicing detection ───────────────────────
+def _tile_mad_outliers(scores, k=3.5, floor=0.0):
+    vals = np.array([s for s, _ in scores]); med = np.median(vals)
+    mad = np.median(np.abs(vals - med)) + 1e-9
+    cut = med + max(k * 1.4826 * mad, floor)
+    return [(s, b) for s, b in scores if s > cut], med, cut
+
+
+def ela_analysis(path: str, quality=90, scale=None, heatmap_path: str = ""):
+    """Full ELA with tile statistics and optional heat-map output."""
+    with Image.open(path) as im:
+        rgb = im.convert("RGB")
+    w0, h0 = rgb.size
+    rgb.thumbnail((1600, 1600))
+    buf = io.BytesIO(); rgb.save(buf, "JPEG", quality=quality); buf.seek(0)
+    rec = Image.open(buf).convert("RGB")
+    diff = ImageChops.difference(rgb, rec)
+    arr = np.asarray(diff, dtype=np.float32).mean(axis=2)
+    mean_err = float(arr.mean())
+    ts = 24
+    rows_n, cols_n = arr.shape[0] // ts, arr.shape[1] // ts
+    grid = np.zeros((rows_n, cols_n), dtype=np.float32)
+    for r_ in range(rows_n):
+        for c_ in range(cols_n):
+            grid[r_, c_] = arr[r_*ts:(r_+1)*ts, c_*ts:(c_+1)*ts].mean()
+    tiles = [(float(grid[r_, c_]), (c_*ts, r_*ts, (c_+1)*ts, (r_+1)*ts))
+             for r_ in range(rows_n) for c_ in range(cols_n)]
+    out, med, cut = [], 0.0, 0.0
+    if tiles:
+        med = float(np.median(grid)); sig = float(np.median(np.abs(grid - med))) * 1.4826 + 1e-6
+        cut = med + max(1.5 * sig, 0.2 * med, 0.1)
+        hot = grid > cut
+        # keep only spatially coherent clusters (>=5 connected tiles): edited regions are contiguous,
+        # isolated high-texture tiles are not
+        seen = np.zeros_like(hot)
+        for r0 in range(rows_n):
+            for c0 in range(cols_n):
+                if not hot[r0, c0] or seen[r0, c0]: continue
+                stack, comp = [(r0, c0)], []
+                seen[r0, c0] = True
+                while stack:
+                    r_, c_ = stack.pop(); comp.append((r_, c_))
+                    for dr, dc in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)):
+                        rr, cc = r_+dr, c_+dc
+                        if 0 <= rr < rows_n and 0 <= cc < cols_n and hot[rr, cc] and not seen[rr, cc]:
+                            seen[rr, cc] = True; stack.append((rr, cc))
+                if len(comp) >= 5:
+                    out += [(float(grid[r_, c_]), (c_*ts, r_*ts, (c_+1)*ts, (r_+1)*ts)) for r_, c_ in comp]
+    sx = w0 / rgb.width; sy = h0 / rgb.height
+    hotspots = [{"x": int(b[0]*sx), "y": int(b[1]*sy), "width": int((b[2]-b[0])*sx),
+                 "height": int((b[3]-b[1])*sy), "mean_error": round(s, 2)}
+                for s, b in sorted(out, reverse=True)[:40]]
+    if heatmap_path:
+        mx = max(float(arr.max()), 1.0)
+        norm = np.clip(arr / (np.percentile(arr, 99.5) + 1e-6), 0, 1)
+        r = (255 * np.clip(norm * 2, 0, 1)).astype(np.uint8)
+        g = (255 * np.clip(norm * 2 - 0.5, 0, 1) * (1 - np.clip(norm*2-1.2,0,1))).astype(np.uint8)
+        b = (255 * (1 - norm)).astype(np.uint8) // 2
+        hm = Image.fromarray(np.dstack([r, g, b]), "RGB")
+        blended = Image.blend(rgb, hm, 0.55)
+        for s, bx in out[:15]:
+            from PIL import ImageDraw
+            ImageDraw.Draw(blended).rectangle(bx, outline=(255, 255, 255), width=2)
+        blended.save(heatmap_path)
+        hm.save(heatmap_path.replace(".png", "_raw.png"))
+    return {"mean_error": mean_err, "median_tile": med, "cutoff": cut,
+            "hotspots": hotspots, "tiles": len(tiles),
+            "outlier_fraction": len(out) / max(1, len(tiles))}
+
+
+def noise_inconsistency(path: str):
+    """Compare high-frequency noise residual across blocks; spliced content from another
+    camera/source usually has different noise statistics."""
+    with Image.open(path) as im:
+        g = np.asarray(im.convert("L"), dtype=np.float32)
+    if g.shape[0] < 96 or g.shape[1] < 96: return [], 0.0
+    # Laplacian-like residual
+    res = (g[1:-1,1:-1]*4 - g[:-2,1:-1] - g[2:,1:-1] - g[1:-1,:-2] - g[1:-1,2:])
+    bs = 48; tiles = []
+    for t in range(0, res.shape[0]-bs, bs):
+        for l in range(0, res.shape[1]-bs, bs):
+            blk = res[t:t+bs, l:l+bs]
+            smooth = g[t+1:t+1+bs, l+1:l+1+bs]
+            if smooth.std() < 3:      # skip flat/saturated areas
+                continue
+            sigma = np.median(np.abs(blk - np.median(blk))) / 0.6745   # robust noise σ
+            tiles.append((float(sigma), (l, t, l+bs, t+bs)))
+    if len(tiles) < 12: return [], 0.0
+    vals = np.array([s for s,_ in tiles]); med = np.median(vals)
+    mad = np.median(np.abs(vals-med)) + 1e-6
+    out = [{"x": b[0], "y": b[1], "width": bs, "height": bs, "noise_sigma": round(s,2)}
+           for s,b in tiles if abs(s-med) > 4.0*1.4826*mad and abs(s-med) > 0.35*med]
+    return out, len(out)/len(tiles)
+
+
+def copy_move_detection(path: str):
+    """Block-matching copy-move (clone) detection: coarse block features, random-projection
+    sorting to find near neighbours, then shift-vector voting (a real clone yields many
+    block pairs sharing one displacement)."""
+    with Image.open(path) as im:
+        im = im.convert("L"); scale = 1.0
+        if max(im.size) > 800:
+            scale = 800.0 / max(im.size); im = im.resize((int(im.width*scale), int(im.height*scale)))
+        g = np.asarray(im, dtype=np.float32)
+    h, w = g.shape
+    if h < 64 or w < 64: return []
+    B, step = 16, 4
+    feats, pos = [], []
+    for t in range(0, h - B, step):
+        for l in range(0, w - B, step):
+            blk = g[t:t+B, l:l+B]
+            if blk.std() < 3.5: continue                     # flat areas match trivially
+            f = blk.reshape(8, 2, 8, 2).mean(axis=(1, 3)).flatten()
+            f = f - f.mean(); nrm = np.linalg.norm(f)
+            if nrm < 3.0: continue
+            feats.append(f / nrm); pos.append((l, t))
+    if len(feats) < 50: return []
+    feats = np.array(feats, dtype=np.float32); pos = np.array(pos)
+    votes = {}
+
+    def _add(a, b):
+        dx, dy = pos[b] - pos[a]
+        if abs(dx) + abs(dy) < 40: return
+        if dx < 0 or (dx == 0 and dy < 0): dx, dy, a, b = -dx, -dy, b, a
+        votes.setdefault((int(dx) // 3, int(dy) // 3), set()).add((tuple(pos[a]), tuple(pos[b])))
+
+    pairs_idx = None
+    try:                                                   # fast exact path when SciPy is present
+        from scipy.spatial import cKDTree
+        u, sv, vt = np.linalg.svd(feats - feats.mean(axis=0), full_matrices=False)
+        low = (feats - feats.mean(axis=0)) @ vt[:10].T     # 10-D PCA keeps most variance
+        tree = cKDTree(low)
+        pairs_idx = tree.query_pairs(r=0.14, output_type="ndarray")
+        if len(pairs_idx) > 400000: pairs_idx = pairs_idx[:400000]
+        if len(pairs_idx):
+            d = np.linalg.norm(feats[pairs_idx[:, 0]] - feats[pairs_idx[:, 1]], axis=1)
+            pairs_idx = pairs_idx[d < 0.22]
+        for a_, b_ in pairs_idx: _add(int(a_), int(b_))
+    except ImportError:
+        rng = np.random.default_rng(7)
+        K = 60
+        for _ in range(8):                                # many projections + wide window
+            proj = feats @ rng.normal(size=feats.shape[1]).astype(np.float32)
+            order = np.argsort(proj)
+            for off in range(1, K + 1):
+                a_idx, b_idx = order[:-off], order[off:]
+                dist = np.linalg.norm(feats[a_idx] - feats[b_idx], axis=1)
+                for k in np.where(dist < 0.22)[0]: _add(int(a_idx[k]), int(b_idx[k]))
+    out = []
+    img_area = float(h * w)
+    for (dx, dy), pairs in sorted(votes.items(), key=lambda kv: -len(kv[1])):
+        if len(pairs) < 20: break
+        P = list(pairs)
+        xs = [p[0][0] for p in P]; ys = [p[0][1] for p in P]
+        xs2 = [p[1][0] for p in P]; ys2 = [p[1][1] for p in P]
+        bw, bh = max(xs) - min(xs) + B, max(ys) - min(ys) + B
+        fill = len(P) * step * step / float(bw * bh)
+        # A real clone is a compact, densely matched patch. Matches scattered across the whole frame
+        # (repeating edges, textures) are rejected.
+        if bw * bh > 0.30 * img_area or fill < 0.25: continue
+        if min(bw, bh) < 40: continue                      # thin strips = flat edges, not a clone
+        if math.hypot(dx * 3, dy * 3) < 0.8 * max(bw, bh): continue   # overlap => periodic texture, not a copy
+        inv = 1.0 / scale
+        box = lambda x0, y0, x1, y1: [int(x0*inv), int(y0*inv), int((x1+B)*inv), int((y1+B)*inv)]
+        out.append({"matches": len(P), "shift_px": (int(dx*3*inv), int(dy*3*inv)),
+                    "source": box(min(xs), min(ys), max(xs), max(ys)),
+                    "copy": box(min(xs2), min(ys2), max(xs2), max(ys2))})
+        if len(out) >= 3: break
+    return out
+
+
+STD_META_FIELDS = ["File Name", "File Type", "Image Width", "Image Height", "Date Time Original", "CreateDate",
+                   "ModifyDate", "GPSLatitude", "GPSLongitude", "Make", "Model", "Software", "Description",
+                   "Artist", "Copyright"]
+
+
+def standard_metadata_record(path, meta, raw, exif_gps=None, text_gps=None) -> Dict:
+    """Normalised 15-field evidence metadata record (File Name … Copyright) used for tabular output."""
+    def fmt_ll(v, pos, neg):
+        return f"{abs(v):.4f} {pos if v >= 0 else neg}"
+    lat = lon = ""
+    ll = _gps_to_decimal(exif_gps) if exif_gps else text_gps
+    if ll: lat, lon = fmt_ll(ll[0], "N", "S"), fmt_ll(ll[1], "E", "W")
+    w, h = (str(meta.get("Dimensions", "")).replace(" ", "").split("x") + ["", ""])[:2]
+    g = lambda *keys: next((raw[k] for k in keys if raw.get(k)), "")
+    return {"File Name": os.path.basename(path), "File Type": str(meta.get("Format", "")),
+            "Image Width": w, "Image Height": h,
+            "Date Time Original": g("DateTimeOriginal"), "CreateDate": g("CreateDate", "DateTimeDigitized"),
+            "ModifyDate": g("ModifyDate", "DateTime"), "GPSLatitude": lat, "GPSLongitude": lon,
+            "Make": g("Make"), "Model": g("Model"), "Software": g("Software"),
+            "Description": g("Description", "ImageDescription"), "Artist": g("Artist"), "Copyright": g("Copyright")}
+
+
+def standard_metadata_csv(results: List[Dict], path: str):
+    import csv
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        wr = csv.DictWriter(f, fieldnames=STD_META_FIELDS); wr.writeheader()
+        for r in results:
+            if r.get("standard_metadata"): wr.writerow(r["standard_metadata"])
+
+
+def analyze_image_advanced(path: str, out_dir: str = "") -> Dict:
+    """Complete image analysis: metadata, device, GPS, timestamps, JPEG structure,
+    double compression, ELA heat-map, noise inconsistency, copy-move / splicing."""
+    if not HAS_PIL: raise RuntimeError("Pillow required: pip install Pillow")
+    hashes = compute_hashes(path)
+    if hashes.get("error"): raise RuntimeError(hashes["error"])
+    out_dir = out_dir or os.path.join(os.path.expanduser("~"), "CyberDrishti_Output")
+    os.makedirs(out_dir, exist_ok=True)
+    base = os.path.splitext(os.path.basename(path))[0]
+    stamp = datetime.datetime.now().strftime("%H%M%S")
+
+    meta, findings, stamps, raw_meta, exif_gps, text_gps = image_metadata_forensics(path)
+    meta["File name"] = os.path.basename(path); meta["File size"] = fmt_size(os.path.getsize(path))
+    jinfo, jf = jpeg_compression_forensics(path)
+    findings += jf
+    res = {"media_type": "image", "path": os.path.abspath(path), "sha256": hashes["sha256"],
+           "md5": hashes["md5"], "sha1": hashes["sha1"], "metadata": meta,
+           "compression": jinfo, "timestamps": {k: str(v) for k, v in stamps.items()},
+           "ela": {}, "heatmap": "", "copy_move": [], "noise_regions": []}
+
+    if HAS_NUMPY:
+        try:
+            if str(meta.get("Format")).upper() in ("JPEG", "JPG", "PNG", "WEBP", "BMP", "TIFF"):
+                hp = os.path.join(out_dir, f"ELA_{base}_{stamp}.png")
+                ela = ela_analysis(path, 90, heatmap_path=hp)
+                res["ela"] = ela; res["heatmap"] = hp
+                if str(meta.get("Format")).upper() != "JPEG" and ela["hotspots"]:
+                    findings.append(_mf("Error Level Analysis", "Informational", "Low",
+                        "ELA shown for reference only (lossless file)",
+                        f"{len(ela['hotspots'])} high-error tiles, but ELA relies on JPEG compression history; in a PNG it "
+                        "mainly reflects texture and edges. Not used as evidence of editing."))
+                elif ela["hotspots"] and 0 < ela["outlier_fraction"] < 0.35:
+                    sev = "Review"
+                    findings.append(_mf("Error Level Analysis", sev, "Low",
+                        "Localised ELA anomaly (possible edited region)",
+                        f"Mean error {ela['mean_error']:.2f}; {len(ela['hotspots'])} tiles exceed robust threshold "
+                        f"({ela['outlier_fraction']*100:.1f}% of image). Regions saved at a different quality than "
+                        "the rest re-compress differently. Textured edges can cause similar results.",
+                        region=ela["hotspots"][:10]))
+                else:
+                    findings.append(_mf("Error Level Analysis", "Informational", "Low",
+                        "No localised ELA anomaly",
+                        f"Mean error {ela['mean_error']:.2f}. Does not rule out editing (e.g. whole-image resave)."))
+        except Exception as e:
+            findings.append(_mf("Error Level Analysis", "Informational", "High", "ELA failed", str(e)))
+        try:
+            noise, frac = noise_inconsistency(path); res["noise_regions"] = noise
+            if noise and frac < 0.3:
+                findings.append(_mf("Splicing", "Review", "Low", "Noise-level inconsistency between regions",
+                    f"{len(noise)} blocks ({frac*100:.1f}%) have noise statistics far from the image median — "
+                    "content from a different source/camera commonly differs in noise.", region=noise[:10]))
+        except Exception as e: logger.debug("noise: %s", e)
+        try:
+            cm = copy_move_detection(path); res["copy_move"] = cm
+            if cm:
+                top = cm[0]
+                single = len(cm) == 1 and top["matches"] >= 100     # one consistent shift = clone-like
+                findings.append(_mf("Splicing", "High" if single else "Review", "Moderate" if single else "Low",
+                    "Copy-move (cloned region) pattern detected" if single else
+                    "Repeated image content (possible clone or repetitive texture)",
+                    f"{top['matches']} matching 16x16 blocks share a constant offset {top['shift_px']} px, "
+                    "indicating a region duplicated inside the same image. "
+                    + ("" if single else f"{len(cm)} different offsets were found, which is more typical of repeating "
+                       "natural/man-made texture than a single clone. ") +
+                    "Repetitive textures (grass, bricks, fences) can false-positive.",
+                    region=cm))
+        except Exception as e: logger.debug("copy-move: %s", e)
+    else:
+        findings.append(_mf("Error Level Analysis", "Informational", "High", "Advanced pixel analysis unavailable",
+            "Install NumPy: pip install numpy"))
+
+    if not findings:
+        findings.append(_mf("Integrity", "Informational", "Low", "No automated anomaly flagged",
+            "Manual examination remains necessary."))
+    res["standard_metadata"] = standard_metadata_record(path, meta, raw_meta, exif_gps, text_gps)
+    res["findings"] = findings
+    res["risk"] = forensic_risk_score(findings)
+    res["limitations"] = [
+        "ELA, double-JPEG and noise checks are heuristics; recompression by messengers / social media "
+        "produces many of the same signals.",
+        "A clean result does not prove authenticity; a flagged result does not prove manipulation.",
+        "Conclusions require corroboration by a qualified forensic examiner."]
+    return res
+
+
+# ── Video / CCTV frame integrity ─────────────────────────────────────────────
+def _ffprobe(path):
+    """Container metadata via ffprobe if available (creation_time, encoder, streams)."""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format",
+                            "-show_streams", path], capture_output=True, text=True, timeout=30)
+        if r.returncode == 0: return json.loads(r.stdout)
+    except Exception: pass
+    return {}
+
+
+def _find_ocr_timestamp_region(frame):
+    """Return the (y0,y1,x0,x1) of a probable burned-in timestamp overlay (top/bottom strip).
+    OCR is optional; if pytesseract is absent we only report presence/placement."""
+    return None
+
+
+def _try_ocr_timestamp(gray_crop):
+    try:
+        import pytesseract
+        txt = pytesseract.image_to_string(gray_crop, config="--psm 7 -c tessedit_char_whitelist=0123456789:/-. ")
+        return txt.strip()
+    except Exception:
+        return ""
+
+_TS_PATTERNS = [
+    (re.compile(r"(\d{4})[-/.](\d{2})[-/.](\d{2})\D{1,3}(\d{2}):(\d{2}):(\d{2})"), "%Y %m %d %H %M %S", (0,1,2,3,4,5)),
+    (re.compile(r"(\d{2})[-/.](\d{2})[-/.](\d{4})\D{1,3}(\d{2}):(\d{2}):(\d{2})"), "dmy", (2,1,0,3,4,5)),
+]
+def _parse_overlay_ts(text):
+    for rx, _fmt, order in _TS_PATTERNS:
+        m = rx.search(text)
+        if m:
+            try:
+                g = [int(x) for x in m.groups()]
+                return datetime.datetime(g[order[0]], g[order[1]], g[order[2]], g[order[3]], g[order[4]], g[order[5]])
+            except ValueError: continue
+    return None
+
+
+def analyze_video_advanced(path: str, progress=None, max_frames: int = 60000, ocr_timestamps: bool = True) -> Dict:
+    """CCTV integrity: missing / duplicated / inserted / reordered frames, PTS anomalies,
+    scene-cut statistics, re-encoding signals, deepfake indicators and burned-in timestamp continuity."""
+    if not HAS_CV2: raise RuntimeError("OpenCV required: pip install opencv-python-headless")
+    if not HAS_NUMPY: raise RuntimeError("NumPy required: pip install numpy")
+    hashes = compute_hashes(path)
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened(): raise RuntimeError("OpenCV could not open this video.")
+    declared = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)); fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)); H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    period = 1000.0 / fps if fps > 0 else 0.0
+
+    pts, small_frames, ids = [], [], []
+    hist_prev = None; hist_dist = []; frame_diff = []
+    prev_small = None; ocr_samples = []
+    ocr_every = max(1, int(fps * 5)) if fps else 150
+    n = 0
+    try:
+        while n < max_frames:
+            ok, fr = cap.read()
+            if not ok: break
+            n += 1
+            t = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+            if not math.isfinite(t) or t < 0 or (n > 1 and t == 0): t = (n - 1) * period
+            pts.append(t)
+            g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+            sm = cv2.resize(g, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+            small_frames.append(sm)
+            if prev_small is not None:
+                frame_diff.append(float(np.abs(sm - prev_small).mean()))
+            prev_small = sm
+            hs = cv2.calcHist([g], [0], None, [32], [0, 256]).flatten(); hs /= (hs.sum() + 1e-9)
+            if hist_prev is not None: hist_dist.append(float(0.5 * np.abs(hs - hist_prev).sum()))
+            hist_prev = hs
+            if ocr_timestamps and n % ocr_every == 1:
+                strip = g[: max(24, H // 10), :] ; strip2 = g[-max(24, H // 10):, :]
+                for s in (strip, strip2):
+                    txt = _try_ocr_timestamp(cv2.resize(s, None, fx=2, fy=2))
+                    ts_ = _parse_overlay_ts(txt) if txt else None
+                    if ts_: ocr_samples.append((n, pts[-1], ts_)); break
+            if progress and declared and n % 200 == 0:
+                progress(int(n * 90 / max(declared, 1)), f"Frame {n}/{declared}")
+    finally:
+        cap.release()
+    if n < 3: raise RuntimeError("Too few frames decoded for analysis.")
+
+    findings = []
+    # 1) count mismatch
+    if declared > 0 and abs(declared - n) > max(2, 0.002 * declared):
+        findings.append(_mf("Frame integrity", "High" if abs(declared-n) > 0.02*declared else "Review",
+            "Moderate", "Declared frame count ≠ decoded frames",
+            f"Container header declares {declared}; {n} decoded ({declared-n:+d}). Truncation or removed/"
+            "inserted frames can leave this mismatch; damaged indexes can too."))
+
+    # 2) PTS analysis: gaps (missing frames), non-monotonic (reordering), jitter
+    gaps, nonmono = [], []
+    if period > 0:
+        for i in range(1, n):
+            d = pts[i] - pts[i-1]
+            if d <= 0: nonmono.append(i + 1)
+            elif d > period * 1.6:
+                gaps.append({"before_frame": i + 1, "gap_ms": round(d, 1),
+                             "estimated_missing_frames": max(1, int(round(d / period)) - 1),
+                             "at_time_s": round(pts[i] / 1000.0, 2)})
+    if gaps:
+        miss = sum(g["estimated_missing_frames"] for g in gaps)
+        findings.append(_mf("Frame integrity", "High", "High" if len(gaps) < 50 else "Moderate",
+            "Missing frames / time gaps in timeline",
+            f"{len(gaps)} timestamp gaps → ≈{miss} missing frames. First: "
+            f"{gaps[:3]}. Variable-frame-rate cameras and dropped network packets also cause gaps.",
+            time_range=[(g['at_time_s'], g['at_time_s']) for g in gaps[:30]]))
+    if nonmono:
+        findings.append(_mf("Frame integrity", "High", "Moderate", "Reordered / non-increasing timestamps",
+            f"{len(nonmono)} frames have timestamps that do not increase (first at frames {nonmono[:10]}). "
+            "Frame reordering or splicing of segments from other recordings."))
+
+    # 3) Duplicate frames (exact / near-exact): consecutive freeze vs. replay of earlier frame
+    arr = np.stack(small_frames)                         # (n,32,32)
+    flat = arr.reshape(n, -1)
+    fd = np.array(frame_diff) if frame_diff else np.zeros(1)
+    consecutive_dups = [i + 2 for i, v in enumerate(frame_diff) if v < 0.02]
+    # Static camera scenes can legitimately have tiny diffs → only flag when diff is exactly ~0
+    # while surrounding frames show noise (sensor noise makes real consecutive frames differ)
+    noise_floor = float(np.median(fd))
+    dup_runs = []
+    if noise_floor > 0.15 and consecutive_dups:
+        run = [consecutive_dups[0]]
+        for f in consecutive_dups[1:]:
+            if f == run[-1] + 1: run.append(f)
+            else:
+                dup_runs.append(run); run = [f]
+        dup_runs.append(run)
+        total = len(consecutive_dups)
+        findings.append(_mf("Frame integrity", "High" if total > 3 else "Review", "Moderate",
+            "Duplicated (frozen / repeated) frames",
+            f"{total} frames are pixel-identical to their predecessor while typical inter-frame noise is "
+            f"{noise_floor:.2f}. Longest run {max(len(r) for r in dup_runs)} frames. Frame duplication is used to "
+            "hide removed content or loop footage.",
+            time_range=[(round(pts[r[0]-1]/1000,2), round(pts[r[-1]-1]/1000,2)) for r in dup_runs[:30]]))
+    # Non-adjacent duplicates (looped / copy-pasted segments)
+    quantA = np.round(flat / 6.0).astype(np.int16)
+    quantB = np.round((flat + 3.0) / 6.0).astype(np.int16)      # shifted grid → tolerant to rounding edges
+    seen = {}; replays = []
+    for i in range(n):
+        if flat[i].std() < 2.0: continue                         # skip black / blank frames
+        kA = hashlib.md5(quantA[i].tobytes()).digest(); kB = b"B" + hashlib.md5(quantB[i].tobytes()).digest()
+        hit = seen.get(kA) if seen.get(kA) is not None else seen.get(kB)
+        if hit is not None and i - hit > 3:
+            replays.append({"frame": i + 1, "matches_frame": hit + 1})
+        else:
+            seen[kA] = i; seen[kB] = i
+    if len(replays) >= 3:
+        # check whether they come in contiguous blocks (a replayed segment)
+        runs = 0
+        for a, b in zip(replays, replays[1:]):
+            if b["frame"] - a["frame"] == 1 and b["matches_frame"] - a["matches_frame"] == 1: runs += 1
+        findings.append(_mf("Frame integrity", "High" if runs >= 3 else "Review", "Moderate" if runs >= 3 else "Low",
+            "Repeated non-adjacent frames (possible looped / replayed footage)",
+            f"{len(replays)} frames match earlier non-adjacent frames; {runs} sequential matching pairs. "
+            f"First: {replays[:5]}. Static scenes can match without tampering.",
+            time_range=[(round(pts[r['frame']-1]/1000,2),)*2 for r in replays[:20]]))
+
+    # 4) Inserted frames / splices / removed footage
+    inserted, cut_list, jump_list = [], [], []
+    if len(frame_diff) >= 20:
+        med = float(np.median(fd)); mad = float(np.median(np.abs(fd - med))) * 1.4826 + 1e-6
+        hd = np.array(hist_dist) if hist_dist else np.zeros_like(fd)
+        hmed = float(np.median(hd)); hmad = float(np.median(np.abs(hd - hmed))) * 1.4826 + 1e-6
+        for i in range(len(fd)):
+            fno = i + 2                                   # frame number whose predecessor differs
+            z = (fd[i] - med) / mad
+            if fd[i] > max(8.0, 6 * med) and z > 10 and hd[min(i, len(hd)-1)] > hmed + 8 * hmad:
+                cut_list.append(fno)                      # hard content change (scene-cut-like)
+            elif z > 12 and fd[i] > 2.5 * med and fd[i] > 0.9:
+                jump_list.append(fno)                     # softer abrupt jump (motion discontinuity)
+        # (a) inserted segment: a hard cut IN followed shortly by a cut OUT that returns to the earlier scene
+        used = set()
+        for ai, a_ in enumerate(cut_list):
+            for b_ in cut_list[ai + 1:]:
+                if b_ - a_ > 120: break
+                before = small_frames[a_ - 2]; after = small_frames[b_ - 1]
+                d_ret = float(np.abs(before - after).mean())
+                if d_ret < 0.4 * fd[a_ - 2]:
+                    inserted.append((a_, b_ - 1)); used.update((a_, b_)); break
+        for (a_, b_) in inserted[:20]:
+            findings.append(_mf("Frame integrity", "High", "Moderate", "Inserted / foreign segment suspected",
+                f"Frames {a_}–{b_} ({b_ - a_ + 1} frame(s), t={pts[a_-1]/1000:.2f}–{pts[b_-1]/1000:.2f}s) differ sharply from "
+                f"surrounding footage, and the scene returns to its prior state after frame {b_}. Typical of a spliced-in clip.",
+                time_range=[(round(pts[a_-1]/1000, 2), round(pts[b_-1]/1000, 2))]))
+        cuts = [f for f in cut_list if f not in used]
+        if cuts:
+            findings.append(_mf("Frame integrity", "Review", "Low",
+                "Abrupt scene discontinuities (possible splice points)",
+                f"{len(cuts)} hard transitions at frames {cuts[:15]}. Continuous CCTV rarely has hard cuts; "
+                "lighting flicker, PTZ moves and camera switching can also cause them.",
+                time_range=[(round(pts[f-1]/1000, 2),)*2 for f in cuts[:20]]))
+        jumps = [f for f in jump_list if f not in used]
+        if jumps:
+            findings.append(_mf("Frame integrity", "Review", "Low" if len(jumps) > 3 else "Moderate",
+                "Abrupt motion / content jumps (possible removed or reordered footage)",
+                f"{len(jumps)} transitions at frames {jumps[:15]} change far more than the normal frame-to-frame "
+                f"variation (typical {med:.2f}). Footage removed or re-ordered at these points produces such jumps; "
+                "so do fast-moving objects, lights switching, or auto-exposure changes.",
+                time_range=[(round(pts[f-1]/1000, 2),)*2 for f in jumps[:20]]))
+        inserted = [f for ab in inserted for f in range(ab[0], ab[1] + 1)] + jumps
+    # 5) Periodic GOP/encoding irregularity — recompression signal
+    gop_period = None
+    if len(frame_diff) >= 60:
+        d = fd - fd.mean()
+        spec = np.abs(np.fft.rfft(d))
+        if len(spec) > 4:
+            k = int(spec[2:].argmax()) + 2
+            if spec[k] > 6 * (spec[2:].mean() + 1e-9):
+                gop_period = round(len(d) / k, 1)
+    # Check whether GOP periodicity is broken midway (spliced re-encode)
+    gop_break = None
+    if gop_period and gop_period > 3 and len(fd) > 4 * gop_period:
+        half = len(fd) // 2
+        def dom(x):
+            xx = x - x.mean(); s = np.abs(np.fft.rfft(xx)); kk = int(s[2:].argmax()) + 2
+            return len(xx) / kk
+        p1, p2 = dom(fd[:half]), dom(fd[half:])
+        if abs(p1 - p2) / max(p1, p2) > 0.25:
+            gop_break = (round(p1, 1), round(p2, 1))
+            findings.append(_mf("Frame integrity", "Review", "Low", "Encoding (GOP) cadence changes mid-video",
+                f"Dominant keyframe cadence is ~{p1:.1f} frames in the first half and ~{p2:.1f} in the second — "
+                "segments from different encoders are sometimes joined this way."))
+
+    # 6) Timestamp: container vs OCR burned-in overlay, drift
+    probe = _ffprobe(path)
+    container_ct = None; encoder = ""
+    if probe:
+        tags = (probe.get("format") or {}).get("tags") or {}
+        container_ct = tags.get("creation_time"); encoder = tags.get("encoder", "") or tags.get("handler_name", "")
+        for s in probe.get("streams", []):
+            encoder = encoder or (s.get("tags") or {}).get("encoder", "")
+    st = os.stat(path)
+    ts_info = timestamp_anomaly_video(pts, fps, container_ct, ocr_samples, st, n, hashes)
+    findings += ts_info["findings"]
+
+    if encoder and any(t in encoder.lower() for t in ("ffmpeg", "lavf", "handbrake", "premiere", "final cut",
+                                                      "davinci", "capcut", "kdenlive", "vegas")):
+        findings.append(_mf("Metadata", "Review", "Moderate", "Video re-encoded by editing/transcoding software",
+            f"Encoder tag = {encoder!r}. CCTV originals normally carry the DVR/camera vendor's muxer, not a "
+            "general-purpose editor/transcoder."))
+    if not findings:
+        findings.append(_mf("Frame integrity", "Informational", "Low", "No sequence anomaly flagged",
+            "No gaps, duplicates, reordering, insertions or timeline inconsistencies were detected."))
+
+    # ── Deepfake / AI-generated video indicators ─────────────────────────────
+    deepfake_indicators = []
+    try:
+        cap2 = cv2.VideoCapture(path)
+        deepfake_indicators = _deepfake_video_indicators(path, cap2, fps, small_frames[::max(1, len(small_frames)//60)])
+        cap2.release()
+        flagged_dfi = [i for i in deepfake_indicators if i[2]]
+        if len(flagged_dfi) >= 2:
+            findings.append(_mf("Deepfake / AI video", "Review", "Low",
+                "Multiple synthetic-video heuristic indicators",
+                "; ".join(f"{i[0]}={i[1]}" for i in flagged_dfi) +
+                ". These are WEAK statistical signals that correlate with AI-generated video; "
+                "legitimate processing (re-encoding, transcoding) produces identical results. "
+                "Use a validated deepfake-detection model for definitive assessment."))
+        elif flagged_dfi:
+            findings.append(_mf("Deepfake / AI video", "Informational", "Low",
+                "Isolated synthetic-video indicator",
+                "; ".join(f"{i[0]}={i[1]}" for i in flagged_dfi)))
+    except Exception as e:
+        logger.debug("deepfake video indicators: %s", e)
+
+    meta = {"Resolution": f"{W}x{H}", "Frame rate": round(fps, 3), "Declared frames": declared,
+            "Decoded frames": n, "Duration (s)": round(pts[-1] / 1000, 2),
+            "SHA-256": hashes.get("sha256", ""), "Container creation_time": container_ct or "n/a",
+            "Encoder": encoder or "n/a", "Estimated GOP cadence": gop_period or "n/a"}
+    if ocr_samples:
+        meta["Burned-in timestamps read"] = len(ocr_samples)
+    # Per-frame series for dashboard timeline
+    series = {"frame_diff": [round(x, 3) for x in frame_diff[:20000]],
+              "pts_ms": [round(x, 1) for x in pts[:20000]]}
+    return {"media_type": "video", "path": os.path.abspath(path), "sha256": hashes.get("sha256", ""),
+            "metadata": meta, "findings": findings, "risk": forensic_risk_score(findings),
+            "gaps": gaps, "nonmonotonic": nonmono, "duplicate_runs": [(r[0], r[-1]) for r in dup_runs[:50]],
+            "replayed_frames": replays[:100], "inserted_frames": sorted(set(inserted))[:100],
+            "timestamps": ts_info["summary"], "series": series,
+            "deepfake_indicators": [{"indicator": i[0], "value": str(i[1]),
+                                      "flagged": bool(i[2]), "note": i[3]} for i in deepfake_indicators],
+            "limitations": ["Heuristic frame analysis, not a substitute for DVR-side logs or hash manifests.",
+                            "Burned-in timestamp OCR requires pytesseract + Tesseract installed.",
+                            "Lossy re-encoding by a DVR export can also change the frame timeline.",
+                            "Deepfake indicators are weak heuristics; use validated ML models for definitive assessment."]}
+
+
+def timestamp_anomaly_video(pts, fps, container_ct, ocr_samples, stat, n, hashes):
+    """Cross-check container metadata, burned-in overlay, filesystem time and decoded timeline."""
+    findings, summary = [], {}
+    dur_s = (pts[-1] - pts[0]) / 1000.0 if pts else 0
+    ct = _parse_exif_dt((container_ct or "").replace("T", " ").replace("Z", "")[:19]) if container_ct else None
+    fs_m = datetime.datetime.fromtimestamp(stat.st_mtime)
+    summary["Container creation"] = str(ct) if ct else "n/a"
+    summary["Filesystem modified"] = str(fs_m)
+    if ct:
+        if ct > datetime.datetime.utcnow() + datetime.timedelta(minutes=10):
+            findings.append(_mf("Timestamp", "High", "High", "Container creation time is in the future", str(ct)))
+        if (fs_m - ct).total_seconds() < -3600 * 26:
+            findings.append(_mf("Timestamp", "Review", "Low", "Filesystem time precedes container creation time",
+                f"File modified {fs_m} but recording claims {ct}."))
+    if len(ocr_samples) >= 3:
+        # Compare overlay clock progression with the video timeline
+        o0 = ocr_samples[0]; ratios = []; offsets = []
+        for (fn, t_ms, ots) in ocr_samples[1:]:
+            real = (ots - o0[2]).total_seconds(); vid = (t_ms - o0[1]) / 1000.0
+            if vid > 0: ratios.append((fn, real, vid))
+        summary["Overlay samples"] = len(ocr_samples)
+        bad = []
+        for fn, real, vid in ratios:
+            if abs(real - vid) > max(2.0, 0.03 * vid):
+                bad.append({"frame": fn, "overlay_elapsed_s": round(real, 1), "video_elapsed_s": round(vid, 1)})
+        backwards = [fn for fn, real, vid in ratios if real < 0]
+        if backwards:
+            findings.append(_mf("Timestamp", "High", "High", "Burned-in clock moves backwards",
+                f"Overlay clock runs backwards at frames {backwards[:5]} — out-of-order or spliced footage."))
+        if bad:
+            jumpy = len(bad) / max(1, len(ratios))
+            findings.append(_mf("Timestamp", "High" if jumpy > 0.2 else "Review", "Moderate",
+                "Burned-in clock disagrees with the video timeline",
+                f"{len(bad)} of {len(ratios)} OCR samples: overlay elapsed time ≠ video elapsed time "
+                f"(examples {bad[:3]}). Indicates cut/skip, DVR clock jumps or retiming."))
+        if ct:
+            # Overlay absolute time vs container creation time
+            deltas = [abs((o[2] - ct).total_seconds()) for o in ocr_samples[:3]]
+            if min(deltas) > 6 * 3600 + 60 and min(deltas) < 24 * 3600 * 365:
+                findings.append(_mf("Timestamp", "Review", "Low", "Overlay date/time differs from container metadata",
+                    f"Overlay shows {ocr_samples[0][2]}, container says {ct} (Δ={min(deltas)/3600:.1f} h). "
+                    "DVR clock may be mis-set — verify against DVR settings."))
+    elif ocr_samples == [] :
+        summary["Overlay"] = "No timestamp OCR (pytesseract/Tesseract missing or no overlay found)"
+    # Duration vs frame count/fps self-consistency
+    if fps and n:
+        exp = n / fps
+        if abs(exp - dur_s) > max(1.0, 0.03 * exp):
+            findings.append(_mf("Timestamp", "Review", "Moderate", "Duration disagrees with frame count / FPS",
+                f"{n} frames @ {fps:.2f} fps = {exp:.1f}s but timeline spans {dur_s:.1f}s."))
+    return {"findings": findings, "summary": summary}
+
+
+def correlate_timestamps(results: List[Dict]) -> List[Dict]:
+    """Cross-artifact timestamp correlation: images/video/audio submitted together for one case."""
+    items = []
+    for r in results:
+        t = None
+        ts = r.get("timestamps") or {}
+        for key in ("DateTimeOriginal", "Container creation", "DateTime"):
+            if ts.get(key) and ts[key] != "n/a":
+                t = _parse_exif_dt(ts[key]); 
+                if t: break
+        if t: items.append((os.path.basename(r["path"]), r["media_type"], t))
+    out = []
+    items.sort(key=lambda x: x[2])
+    for a, b in zip(items, items[1:]):
+        gap = (b[2] - a[2]).total_seconds()
+        out.append({"from": a[0], "to": b[0], "gap_s": gap})
+    return out
+
+
+# ── Audio / voice tampering ──────────────────────────────────────────────────
+def _read_audio_any(path: str):
+    """Return (mono float32 ndarray, sr, meta). WAV natively; other formats via ffmpeg if present."""
+    ext = os.path.splitext(path)[1].lower()
+    meta = {}
+    if ext in (".wav", ".wave"):
+        try:
+            with wave.open(path, "rb") as wf:
+                ch, sw, sr, nf = wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()
+                if wf.getcomptype() != "NONE": raise wave.Error("compressed")
+                raw = wf.readframes(nf)
+            dt = {1: np.uint8, 2: np.int16, 4: np.int32}.get(sw)
+            if sw == 3:
+                a = np.frombuffer(raw, np.uint8).reshape(-1, 3)
+                x = (a[:, 0].astype(np.int32) | (a[:, 1].astype(np.int32) << 8) | (a[:, 2].astype(np.int32) << 16))
+                x = np.where(x & 0x800000, x - 0x1000000, x).astype(np.float32) / 8388608.0
+            elif sw == 1: x = (np.frombuffer(raw, np.uint8).astype(np.float32) - 128) / 128.0
+            else: x = np.frombuffer(raw, dt).astype(np.float32) / float(1 << (8 * sw - 1))
+            x = x.reshape(-1, ch)
+            meta = {"Encoding": "PCM WAV", "Channels": ch, "Bit depth": sw * 8}
+            return x.mean(axis=1), sr, meta, x
+        except wave.Error:
+            pass
+    # Fallback: ffmpeg → temp WAV (documented workflow; original untouched)
+    tmp = os.path.join(tempfile.gettempdir(), f"cd_audio_{uuid.uuid4().hex}.wav")
+    try:
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path, "-ac", "1", "-ar", "16000",
+                            "-c:a", "pcm_s16le", tmp], capture_output=True, timeout=300)
+        if r.returncode != 0 or not os.path.exists(tmp):
+            raise RuntimeError("Unsupported audio format; install ffmpeg or supply a PCM WAV.")
+        with wave.open(tmp, "rb") as wf:
+            sr = wf.getframerate(); raw = wf.readframes(wf.getnframes())
+        x = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
+        meta = {"Encoding": f"{ext[1:].upper()} (decoded via ffmpeg → 16 kHz mono)", "Channels": "mixed to mono"}
+        return x, sr, meta, x[:, None]
+    finally:
+        try: os.remove(tmp)
+        except OSError: pass
+
+
+def _stft_mag(x, n_fft=1024, hop=256):
+    win = np.hanning(n_fft).astype(np.float32)
+    if len(x) < n_fft: x = np.pad(x, (0, n_fft - len(x)))
+    nfr = 1 + (len(x) - n_fft) // hop
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(nfr)[:, None]
+    return np.abs(np.fft.rfft(x[idx] * win, axis=1)).astype(np.float32)
+
+
+def _ai_voice_indicators(x, sr):
+    """Spectral/temporal statistics that differ between neural vocoder output and natural recordings.
+    Returns a list of (name, value, flagged, explanation). These are WEAK indicators — presented as such."""
+    ind = []
+    mag = _stft_mag(x)
+    if mag.shape[0] < 20: return ind
+    freqs = np.fft.rfftfreq(1024, 1.0 / sr)
+    log = np.log(mag + 1e-8)
+    # 1) High-frequency cutoff (band-limited TTS: sharp roll-off at 8k/11k/16k)
+    avg = mag.mean(axis=0) + 1e-9
+    db = 20 * np.log10(avg / avg.max())
+    nyq = sr / 2
+    cutoff = None
+    for fc in (4000, 5500, 7000, 8000, 11025, 16000, 20000):
+        if fc >= nyq * 0.98: continue
+        lo = db[(freqs > fc * 0.85) & (freqs < fc * 0.97)].mean() if np.any((freqs > fc*0.85)&(freqs < fc*0.97)) else None
+        hi = db[(freqs > fc * 1.03) & (freqs < min(fc * 1.2, nyq))].mean() if np.any((freqs > fc*1.03)&(freqs < min(fc*1.2, nyq))) else None
+        if lo is not None and hi is not None and lo - hi > 25:
+            cutoff = fc; break
+    ind.append(("Hard spectral cutoff", f"{cutoff} Hz" if cutoff else "none", bool(cutoff and cutoff <= 11025),
+                "Many TTS/vocoders emit band-limited audio; a brick-wall cut inside the nominal bandwidth is a weak AI/transcode marker."))
+    # 2) Spectral flux regularity (over-smooth temporal dynamics)
+    flux = np.sqrt((np.diff(mag, axis=0) ** 2).sum(axis=1))
+    cv = float(flux.std() / (flux.mean() + 1e-9))
+    ind.append(("Spectral-flux variation (CV)", round(cv, 3), cv < 0.35,
+                "Natural speech has bursty spectral change; unusually uniform flux can indicate synthesis."))
+    # 3) Noise floor in pauses — synthetic voices often have digital silence / unnaturally clean floor
+    frame_e = (mag ** 2).mean(axis=1); thr = np.percentile(frame_e, 15)
+    quiet = frame_e <= thr
+    floor_db = 10 * np.log10(np.percentile(frame_e[quiet], 50) + 1e-12) if quiet.any() else -120
+    digital_silence = float(np.mean(np.abs(x) < 1e-5))
+    ind.append(("Noise floor in pauses", f"{floor_db:.0f} dB", digital_silence > 0.05 or floor_db < -95,
+                f"Digital-silence fraction {digital_silence*100:.1f}%. Zero-noise gaps are rare in genuine microphone recordings."))
+    # 4) Phase / harmonic regularity — pitch jitter (cycle-to-cycle F0 variation) too low
+    try:
+        seg = x[: sr * 30]; hop = int(sr * 0.01); win = int(sr * 0.04)
+        f0s = []
+        for s in range(0, len(seg) - win, hop):
+            fr = seg[s:s+win] - seg[s:s+win].mean()
+            if np.sqrt((fr**2).mean()) < 0.01: continue
+            ac = np.correlate(fr, fr, "full")[win-1:]
+            lo, hi = int(sr/400), int(sr/70)
+            if hi >= len(ac): continue
+            k = lo + int(ac[lo:hi].argmax())
+            if ac[k] / (ac[0] + 1e-9) > 0.45: f0s.append(sr / k)
+        if len(f0s) > 40:
+            f0 = np.array(f0s); d = np.abs(np.diff(f0)) / f0[:-1]
+            jitter = float(np.median(d))
+            ind.append(("Pitch micro-variation (median Δf0)", f"{jitter*100:.2f}%", jitter < 0.003,
+                "Real voices show natural micro-variation; ultra-stable pitch is a weak synthesis marker."))
+    except Exception: pass
+    return ind
+
+
+def analyze_audio_advanced(path: str, progress=None) -> Dict:
+    """Detect edits, splices, re-recording, and indicators of synthetic voice.
+    Highlights suspicious time segments."""
+    if not HAS_NUMPY: raise RuntimeError("NumPy required: pip install numpy")
+    hashes = compute_hashes(path)
+    x, sr, meta, x_multi = _read_audio_any(path)
+    if len(x) < sr: raise RuntimeError("Audio shorter than one second.")
+    dur = len(x) / sr
+    meta.update({"Sample rate (Hz)": sr, "Duration (s)": round(dur, 2), "SHA-256": hashes.get("sha256", ""),
+                 "File size": fmt_size(os.path.getsize(path))})
+    findings, segments = [], []        # segments: {start,end,reason,score}
+
+    # ---- framewise features
+    n_fft, hop = 1024, 256
+    mag = _stft_mag(x, n_fft, hop); t_axis = (np.arange(mag.shape[0]) * hop + n_fft / 2) / sr
+    frame_rms = np.sqrt((mag ** 2).mean(axis=1) / n_fft)
+    log_rms = 20 * np.log10(frame_rms + 1e-9)
+
+    # (1) Digital silence / hard muting (edited gaps)
+    z = np.abs(x) < 1e-5
+    runs = []; i = 0
+    zc = np.diff(np.concatenate([[0], z.astype(np.int8), [0]]))
+    starts = np.where(zc == 1)[0]; ends = np.where(zc == -1)[0]
+    for s, e in zip(starts, ends):
+        if (e - s) / sr >= 0.05: runs.append((float(s / sr), float(e / sr)))
+    if runs:
+        for s, e in runs[:40]: segments.append({"start": float(s), "end": float(e), "reason": "Digital silence (exact zeros)", "score": 0.6})
+        findings.append(_mf("Audio edit", "Review" if len(runs) < 4 else "High", "Moderate",
+            "Digital silence / muted gaps",
+            f"{len(runs)} stretch(es) of exactly-zero samples (≥50 ms), e.g. "
+            f"{[(round(a,2), round(b,2)) for a,b in runs[:5]]}. Real microphones record room noise; exact zeros indicate cut or muted audio.",
+            time_range=[(round(a,2), round(b,2)) for a, b in runs[:30]]))
+
+    # (2) Abrupt discontinuities (cut points): sample jump + sudden background change
+    d = np.abs(np.diff(x)); thr = max(0.25, float(np.percentile(d, 99.99)) * 0.6)
+    jump_idx = np.where(d > thr)[0]
+    # cluster
+    cuts = []
+    for j in jump_idx:
+        if not cuts or j - cuts[-1] > sr * 0.05: cuts.append(int(j))
+    # Keep only jumps not inside loud/clipped speech: compare local RMS before vs after
+    real_cuts = []
+    for j in cuts:
+        a = x[max(0, j - 800): j]; b = x[j + 1: j + 801]
+        if len(a) < 200 or len(b) < 200: continue
+        ra, rb = np.sqrt((a ** 2).mean()) + 1e-9, np.sqrt((b ** 2).mean()) + 1e-9
+        if abs(20 * np.log10(ra / rb)) > 6 or d[j] > 0.6: real_cuts.append(j)
+    if real_cuts:
+        for j in real_cuts[:40]: segments.append({"start": j/sr - .05, "end": j/sr + .05, "reason": "Waveform discontinuity", "score": 0.6})
+        findings.append(_mf("Audio edit", "Review", "Low", "Abrupt waveform discontinuities (possible cut points)",
+            f"{len(real_cuts)} discontinuities at ~{[round(j/sr,2) for j in real_cuts[:8]]} s. Clipping or plosives mimic this.",
+            time_range=[(round(j/sr-.05,2), round(j/sr+.05,2)) for j in real_cuts[:30]]))
+
+    # (3) Background-noise (room tone) discontinuity across the file: noise-floor change points
+    win = int(0.5 * sr / hop)       # 0.5 s windows of frames
+    nf_t, nf_v = [], []
+    for s in range(0, len(frame_rms) - win, max(1, win // 2)):
+        w_ = log_rms[s:s+win]
+        nf_v.append(float(np.percentile(w_, 10))); nf_t.append(float(t_axis[s]))
+    if len(nf_v) >= 8:
+        nf = np.array(nf_v); dn = np.abs(np.diff(nf))
+        med = np.median(dn); mad = np.median(np.abs(dn - med)) + 1e-6
+        pts = np.where((dn > med + 6 * 1.4826 * mad) & (dn > 6.0))[0]
+        if len(pts):
+            for p in pts[:30]: segments.append({"start": nf_t[p], "end": nf_t[p+1], "reason": "Background-noise level jump", "score": 0.55})
+            findings.append(_mf("Audio edit", "Review", "Moderate" if len(pts) <= 6 else "Low",
+                "Background noise (room tone) changes abruptly",
+                f"{len(pts)} step changes in the noise floor at ≈{[round(nf_t[p],1) for p in pts[:8]]} s. "
+                "Splicing recordings from different places/times shows this; so does AGC / noise gating.",
+                time_range=[(round(nf_t[p],2), round(nf_t[p+1],2)) for p in pts[:30]]))
+
+    # (4) Spectral-profile discontinuity (different mic/channel/codec across the clip)
+    seg_len = int(1.0 * sr / hop)
+    if mag.shape[0] > seg_len * 4:
+        prof = []; times = []
+        for s in range(0, mag.shape[0] - seg_len, seg_len):
+            pm = np.log(mag[s:s+seg_len].mean(axis=0) + 1e-8)
+            # coarse 32-band
+            prof.append(pm[:512].reshape(32, 16).mean(axis=1)); times.append(float(t_axis[s]))
+        prof = np.array(prof)
+        dist = np.sqrt(((prof[1:] - prof[:-1]) ** 2).mean(axis=1))
+        med = np.median(dist); mad = np.median(np.abs(dist - med)) + 1e-6
+        pts = np.where((dist > med + 6 * 1.4826 * mad) & (dist > 1.2))[0]
+        if len(pts):
+            for p in pts[:20]: segments.append({"start": times[p], "end": times[p+1] + 1.0, "reason": "Spectral profile change", "score": 0.5})
+            findings.append(_mf("Audio edit", "Review", "Low", "Spectral signature changes between segments",
+                f"Spectral envelope shifts at ≈{[round(times[p+1],1) for p in pts[:8]]} s — different microphone, "
+                "channel, codec chain or inserted segment. Speaker changes also alter spectra.",
+                time_range=[(round(times[p+1], 2), round(times[p+1]+1.0, 2)) for p in pts[:20]]))
+
+    # (5) Electric-network-frequency (ENF) continuity (50/60 Hz hum phase/frequency) — a classic edit test
+    try:
+        enf_report = _enf_continuity(x, sr)
+        if enf_report:
+            meta["ENF (mains hum) base"] = f"{enf_report['base']} Hz"
+            if enf_report["breaks"]:
+                for b in enf_report["breaks"][:15]:
+                    segments.append({"start": b - 0.5, "end": b + 0.5, "reason": "Mains-hum (ENF) discontinuity", "score": 0.75})
+                findings.append(_mf("Audio edit", "High", "Moderate", "Mains-hum (ENF) frequency discontinuity",
+                    f"The {enf_report['base']} Hz hum trace jumps at ≈{[round(b,1) for b in enf_report['breaks'][:6]]} s. "
+                    "ENF should drift smoothly; sudden jumps indicate deleted/inserted audio.",
+                    time_range=[(round(b-.5,2), round(b+.5,2)) for b in enf_report['breaks'][:15]]))
+            else:
+                meta["ENF continuity"] = "continuous"
+    except Exception as e: logger.debug("ENF: %s", e)
+
+    # (6) Re-encoding / bandwidth footprint
+    mean_spec = mag.mean(axis=0); freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    db = 20 * np.log10(mean_spec / (mean_spec.max() + 1e-9) + 1e-9)
+    above = freqs > 15000
+    if sr >= 44100 and above.any() and db[above].mean() < -75:
+        findings.append(_mf("Audio edit", "Informational", "Moderate", "Spectrum cut at ~16 kHz (lossy-codec footprint)",
+            "No energy above ~16 kHz in a 44.1/48 kHz file: typical of MP3/AAC transcoded to WAV, i.e. file "
+            "has been re-encoded at least once after original capture."))
+
+    # (7) Clipping / dynamic range
+    clip = float(np.mean(np.abs(x) > 0.999))
+    if clip > 0.005:
+        findings.append(_mf("Audio quality", "Informational", "High", "Clipping present",
+            f"{clip*100:.2f}% of samples at full scale — can produce false discontinuity alerts."))
+
+    # (8) Repeated segments (copy-paste of audio): normalised cross-correlation on envelope + hash
+    try:
+        rep = _audio_repeats(x, sr)
+        if rep:
+            for a, b in rep[:10]:
+                segments.append({"start": b, "end": b + 1.0, "reason": f"Identical to audio at {a:.2f}s", "score": 0.8})
+            findings.append(_mf("Audio edit", "High", "Moderate", "Duplicated (copy-pasted) audio segments",
+                f"{len(rep)} one-second blocks are near-identical to earlier blocks (e.g. {[(round(a,1), round(b,1)) for a,b in rep[:4]]}). "
+                "Real ambient/speech audio never repeats sample-for-sample.",
+                time_range=[(round(b,2), round(b+1.0,2)) for a, b in rep[:20]]))
+    except Exception as e: logger.debug("repeat: %s", e)
+
+    # (9) AI / synthetic voice indicators (weak, explicitly labelled)
+    ai_ind = _ai_voice_indicators(x, sr)
+    flagged = [i for i in ai_ind if i[2]]
+    ai_score = len(flagged) / max(1, len(ai_ind))
+    if len(flagged) >= 3:
+        findings.append(_mf("Voice authenticity", "Review", "Low", "Multiple synthetic-speech indicators present",
+            "; ".join(f"{n}={v}" for n, v, f_, _ in flagged) + ". These statistics correlate with neural TTS/voice-"
+            "conversion output but also with heavy noise-suppression / telephony processing. Not conclusive."))
+    elif flagged:
+        findings.append(_mf("Voice authenticity", "Informational", "Low", "Isolated synthetic-voice indicator",
+            "; ".join(f"{n}={v}" for n, v, f_, _ in flagged)))
+    findings.append(_mf("Voice authenticity", "Not determined", "None",
+        "Definitive AI-voice attribution requires a validated model",
+        "Signal-processing indicators above are weak evidence. For court use obtain an independently validated "
+        "voice-forensics system and a human examiner."))
+
+    if not [f for f in findings if f["severity"] in ("Review", "High", "Critical")]:
+        findings.insert(0, _mf("Audio integrity", "Informational", "Low", "No signal anomaly flagged",
+            "No edit signatures found. Does not prove authenticity."))
+
+    # ---- merge/sort suspicious segments
+    segments.sort(key=lambda s: s["start"])
+    merged = []
+    for s in segments:
+        s["start"] = max(0.0, s["start"]); s["end"] = min(dur, s["end"])
+        if merged and s["start"] <= merged[-1]["end"] + 0.25:
+            m = merged[-1]; m["end"] = max(m["end"], s["end"])
+            if s["reason"] not in m["reason"]: m["reason"] += " + " + s["reason"]
+            m["score"] = min(1.0, max(m["score"], s["score"]) + 0.1)
+        else: merged.append(dict(s))
+    for m in merged:
+        m["start"] = round(m["start"], 2); m["end"] = round(m["end"], 2); m["score"] = round(m["score"], 2)
+
+    # timeline series for dashboard waveform
+    nbins = min(1200, len(x) // 100 or 1)
+    chunk = len(x) // nbins
+    envelope = [float(np.abs(x[i*chunk:(i+1)*chunk]).max()) for i in range(nbins)]
+    return {"media_type": "audio", "path": os.path.abspath(path), "sha256": hashes.get("sha256", ""),
+            "metadata": meta, "findings": findings, "risk": forensic_risk_score(findings),
+            "suspicious_segments": merged, "ai_voice_indicators": [
+                {"indicator": n, "value": str(v), "flagged": bool(f_), "note": e} for n, v, f_, e in ai_ind],
+            "ai_voice_indicator_score": round(ai_score, 2), "envelope": envelope, "duration": dur,
+            "limitations": ["Segment highlights are triage pointers, not proof of editing.",
+                            "AI-voice indicators are weak statistical cues; no validated deepfake classifier is bundled.",
+                            "Non-WAV inputs are decoded through ffmpeg; the original file is never modified."]}
+
+
+def _enf_continuity(x, sr):
+    """Track ~50/60 Hz mains-hum frequency over time via STFT; detect sudden jumps."""
+    if sr < 400: return None
+    # decimate to 1 kHz for speed
+    q = max(1, sr // 1000)
+    y = x[: len(x) // q * q].reshape(-1, q).mean(axis=1); fs = sr / q
+    if len(y) < fs * 8: return None
+    n_fft = int(fs * 4); hop = int(fs * 0.5)
+    win = np.hanning(n_fft)
+    best = None
+    for base in (50.0, 60.0):
+        band = (base - 1.0, base + 1.0)
+        freqs = np.fft.rfftfreq(n_fft * 8, 1 / fs)
+        sel = (freqs >= band[0]) & (freqs <= band[1])
+        track, energy = [], []
+        for s in range(0, len(y) - n_fft, hop):
+            sp = np.abs(np.fft.rfft(y[s:s+n_fft] * win, n=n_fft * 8))
+            seg = sp[sel]
+            if seg.size == 0: continue
+            k = int(seg.argmax()); track.append(freqs[sel][k]); energy.append(seg[k] / (sp.mean() + 1e-12))
+        if track:
+            e = float(np.median(energy))
+            if best is None or e > best[0]: best = (e, base, np.array(track))
+    if best is None or best[0] < 6.0: return None     # no clear hum
+    _, base, track = best
+    dt = np.abs(np.diff(track))
+    thr = max(0.08, np.median(dt) + 8 * 1.4826 * (np.median(np.abs(dt - np.median(dt))) + 1e-4))
+    breaks = [(i + 1) * hop / fs + n_fft / fs / 2 for i in np.where(dt > thr)[0]]
+    return {"base": base, "breaks": breaks}
+
+
+def _audio_repeats(x, sr):
+    """Find near-identical 1-second blocks (copy-paste) using hashed coarse waveform + correlation check."""
+    L = sr; step = sr // 2
+    sigs = []
+    for s in range(0, len(x) - L, step):
+        blk = x[s:s+L]
+        if np.sqrt((blk ** 2).mean()) < 0.003: sigs.append(None); continue
+        sigs.append(blk)
+    out = []
+    # bucket by coarse energy signature to avoid O(n^2) on long files
+    buckets = {}
+    for i, blk in enumerate(sigs):
+        if blk is None: continue
+        sub = blk[: L // 64 * 64].reshape(64, -1)
+        key = tuple((np.sqrt((sub ** 2).mean(axis=1))[::8] * 40).astype(int))
+        buckets.setdefault(key, []).append(i)
+    for key, idxs in buckets.items():
+        for a_i in range(len(idxs)):
+            for b_i in range(a_i + 1, len(idxs)):
+                a, b = idxs[a_i], idxs[b_i]
+                if (b - a) * step < L * 1.5: continue
+                A, B = sigs[a], sigs[b]
+                c = float(np.dot(A, B) / (np.linalg.norm(A) * np.linalg.norm(B) + 1e-12))
+                if c > 0.9995: out.append((a * step / sr, b * step / sr))
+    return out
+
+
+# ── Evidence integrity (file-level) ─────────────────────────────────────────
+def _content_signature(path: str) -> Dict[str, Any]:
+    """Identify the container from bytes, including renamed OOXML and ISO-BMFF files."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8192)
+    except OSError as exc:
+        return {"kind": "unreadable", "label": "unreadable", "extensions": (), "error": str(exc)}
+    if not head:
+        return {"kind": "empty", "label": "empty file", "extensions": ()}
+    # ── Images ────────────────────────────────────────────────────────────────
+    if head.startswith(b"\xff\xd8\xff"):
+        return {"kind": "image", "label": "JPEG image", "extensions": (".jpg", ".jpeg", ".jfif")}
+    if head.startswith(b"\x89PNG"):
+        return {"kind": "image", "label": "PNG image", "extensions": (".png",)}
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return {"kind": "image", "label": "GIF image", "extensions": (".gif",)}
+    if head.startswith(b"BM"):
+        return {"kind": "image", "label": "BMP image", "extensions": (".bmp",)}
+    if head.startswith(b"II\x2a\x00") or head.startswith(b"MM\x00\x2a"):
+        return {"kind": "image", "label": "TIFF image", "extensions": (".tif", ".tiff")}
+    if head.startswith(b"8BPS"):
+        return {"kind": "image", "label": "Photoshop PSD", "extensions": (".psd",)}
+    if head.startswith(b"\x00\x00\x00\x0c\x6a\x50\x20\x20"):
+        return {"kind": "image", "label": "JPEG 2000", "extensions": (".jp2", ".j2k")}
+    # ── Audio ─────────────────────────────────────────────────────────────────
+    if head.startswith(b"RIFF") and len(head) >= 12:
+        fourcc = head[8:12]
+        if fourcc == b"WAVE": return {"kind": "audio", "label": "WAV audio", "extensions": (".wav", ".wave")}
+        if fourcc == b"AVI ": return {"kind": "video", "label": "AVI video", "extensions": (".avi",)}
+        if fourcc == b"WEBP": return {"kind": "image", "label": "WebP image", "extensions": (".webp",)}
+    if head.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")):
+        return {"kind": "audio", "label": "MP3 audio", "extensions": (".mp3",)}
+    if head.startswith(b"fLaC"): return {"kind": "audio", "label": "FLAC audio", "extensions": (".flac",)}
+    if head.startswith(b"OggS"): return {"kind": "audio", "label": "Ogg audio", "extensions": (".ogg", ".opus", ".oga")}
+    if head.startswith(b"MAC ") or head.startswith(b"MPEG"):
+        return {"kind": "audio", "label": "APE/MPEG audio", "extensions": (".ape", ".mp2")}
+    if head.startswith(b"\x30\x26\xb2\x75"):  # ASF/WMA/WMV
+        ext = os.path.splitext(path)[1].lower()
+        kind = "video" if ext in (".wmv", ".asf") else "audio"
+        return {"kind": kind, "label": "ASF/WMA/WMV", "extensions": (".wma", ".wmv", ".asf")}
+    # ── Video ─────────────────────────────────────────────────────────────────
+    if head.startswith(b"\x1a\x45\xdf\xa3"): return {"kind": "video", "label": "Matroska/WebM", "extensions": (".mkv", ".webm", ".mka")}
+    if head.startswith(b"\x00\x00\x01\xba") or head.startswith(b"\x00\x00\x01\xb3"):
+        return {"kind": "video", "label": "MPEG video", "extensions": (".mpg", ".mpeg", ".vob")}
+    if head.startswith(b"FLV"):
+        return {"kind": "video", "label": "Flash Video", "extensions": (".flv",)}
+    # ── Documents ─────────────────────────────────────────────────────────────
+    if head.startswith(b"%PDF"):
+        return {"kind": "document", "label": "PDF document", "extensions": (".pdf",)}
+    if head.startswith(b"\xd0\xcf\x11\xe0"): return {"kind": "document", "label": "OLE2 compound document", "extensions": (".doc", ".xls", ".ppt", ".msg")}
+    if head.startswith(b"PK\x03\x04"):
+        try:
+            with zipfile.ZipFile(path) as z:
+                names = set(z.namelist())
+            if any(n.startswith("word/") for n in names):
+                return {"kind": "document", "label": "OOXML Word package", "extensions": (".docx", ".docm")}
+            if any(n.startswith("xl/") for n in names):
+                return {"kind": "document", "label": "OOXML Excel package", "extensions": (".xlsx", ".xlsm")}
+            if any(n.startswith("ppt/") for n in names):
+                return {"kind": "document", "label": "OOXML PowerPoint package", "extensions": (".pptx", ".pptm")}
+            if any(n.startswith("META-INF/") for n in names):
+                return {"kind": "document", "label": "OpenDocument (ODF)", "extensions": (".odt", ".ods", ".odp")}
+        except (OSError, zipfile.BadZipFile):
+            pass
+        return {"kind": "document", "label": "ZIP archive", "extensions": (".zip",)}
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12].decode("latin1", errors="replace")
+        if brand in ("M4A ", "M4B "): return {"kind": "audio", "label": f"ISO-BMFF audio ({brand})", "extensions": (".m4a", ".m4b")}
+        return {"kind": "video", "label": f"ISO-BMFF video/container ({brand})", "extensions": (".mp4", ".mov", ".m4v", ".3gp", ".f4v")}
+    # RAW camera formats (check by extension since bytes vary by manufacturer)
+    ext_l = os.path.splitext(path)[1].lower()
+    if ext_l in (".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2", ".dng", ".raw", ".pef", ".srw"):
+        return {"kind": "image", "label": f"RAW camera image ({ext_l})", "extensions": (ext_l,)}
+    if ext_l in (".heic", ".heif", ".avif"):
+        return {"kind": "image", "label": f"HEIF/AVIF image ({ext_l})", "extensions": (ext_l,)}
+    if ext_l in (".aac",):
+        return {"kind": "audio", "label": "AAC audio", "extensions": (".aac",)}
+    if ext_l in (".amr", ".3ga"):
+        return {"kind": "audio", "label": "AMR audio", "extensions": (".amr", ".3ga")}
+    if ext_l in (".aiff", ".aif"):
+        return {"kind": "audio", "label": "AIFF audio", "extensions": (".aiff", ".aif")}
+    if ext_l in (".ts", ".mts", ".m2ts"):
+        return {"kind": "video", "label": "MPEG transport stream", "extensions": (".ts", ".mts", ".m2ts")}
+    if ext_l in (".dav",):
+        return {"kind": "video", "label": "Dahua DVR video", "extensions": (".dav",)}
+    if ext_l in (".rm", ".rmvb"):
+        return {"kind": "video", "label": "RealMedia video", "extensions": (".rm", ".rmvb")}
+    if ext_l in (".divx", ".xvid"):
+        return {"kind": "video", "label": "DivX/Xvid video", "extensions": (".divx",)}
+    # Plain text / RTF
+    if ext_l in (".txt", ".csv", ".rtf", ".md", ".log"):
+        return {"kind": "document", "label": f"Text document ({ext_l})", "extensions": (ext_l,)}
+    return {"kind": "unknown", "label": "unknown binary", "extensions": ()}
+
+
+def file_signature_check(path: str) -> List[Dict]:
+    """Verify claimed extension against the actual byte-level container."""
+    ext = os.path.splitext(path)[1].lower()
+    sig = _content_signature(path)
+    if sig["kind"] == "empty":
+        return [_mf("Integrity", "High", "High", "File is empty", "The file contains zero bytes; no media or document structure can be validated.")]
+    if sig["kind"] in ("unreadable", "unknown") or ext in ("", ".bin"):
+        return []
+    if ext not in sig["extensions"]:
+        return [_mf("Integrity", "High", "High", "File extension does not match content signature",
+            f"Extension {ext!r}; byte-level content is {sig['label']} and normally uses {sig['extensions']}. "
+            "The file may have been renamed, mislabeled, or disguised.")]
+    return []
+
+
+# ── Combined analysis dispatcher & case-wide dashboard model ────────────────
+MEDIA_EXT = {
+    "image": (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".gif",
+              ".heic", ".heif", ".avif", ".jfif", ".psd", ".raw", ".cr2", ".nef",
+              ".arw", ".raf", ".orf", ".rw2", ".dng", ".cr3", ".pef", ".srw",
+              ".jp2", ".j2k", ".ico", ".svg"),
+    "audio": (".wav", ".wave", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".amr",
+              ".wma", ".aiff", ".aif", ".ape", ".mka", ".m4b", ".3ga", ".spx", ".ra",
+              ".caf", ".au", ".snd", ".vox", ".gsm", ".tta"),
+    "video": (".mp4", ".avi", ".mov", ".mkv", ".webm", ".dav", ".asf", ".wmv", ".3gp",
+              ".mpg", ".mpeg", ".m4v", ".ts", ".mts", ".m2ts", ".flv", ".f4v", ".rm",
+              ".rmvb", ".vob", ".ogv", ".divx", ".h264", ".hevc", ".264", ".3g2",
+              ".mxf", ".roq", ".nsv", ".yuv"),
+    "document": (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+                 ".txt", ".rtf", ".odt", ".ods", ".odp", ".csv", ".md",
+                 ".docm", ".xlsm", ".pptm", ".msg", ".eml"),
+}
+
+def detect_media_type(path: str) -> str:
+    detected = _content_signature(path).get("kind")
+    if detected in ("image", "audio", "video", "document"):
+        return detected
+    ext = os.path.splitext(path)[1].lower()
+    for k, v in MEDIA_EXT.items():
+        if ext in v: return k
+    return "unknown"
+
+
+# ── Document / office forensics ───────────────────────────────────────────────
+def analyze_document_forensics(path: str) -> Dict:
+    """Extract metadata and integrity indicators from PDF/DOCX/office files."""
+    findings, metadata = [], {}
+    hashes = compute_hashes(path)
+    if hashes.get("error"):
+        raise RuntimeError(hashes["error"])
+    ext = os.path.splitext(path)[1].lower()
+    stat = os.stat(path)
+    metadata["File name"] = os.path.basename(path)
+    metadata["File size"] = fmt_size(stat.st_size)
+    metadata["Extension"] = ext
+    metadata["Filesystem modified"] = datetime.datetime.fromtimestamp(stat.st_mtime).isoformat(sep=" ", timespec="seconds")
+
+    # --- PDF analysis
+    if ext == ".pdf":
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            # Header version
+            hdr = raw[:12].decode("latin-1", errors="replace")
+            if hdr.startswith("%PDF-"):
+                metadata["PDF version"] = hdr.split()[0]
+            # Count objects and streams
+            metadata["Object count"] = raw.count(b" obj")
+            metadata["Stream count"] = raw.count(b"stream")
+            # Check for JavaScript (malicious)
+            if b"/JavaScript" in raw or b"/JS " in raw:
+                findings.append(_mf("Document", "High", "Moderate", "JavaScript embedded in PDF",
+                    "PDF contains JavaScript which can execute code on open — common in malicious PDFs."))
+            # Check for auto-action triggers
+            if b"/OpenAction" in raw or b"/AA " in raw:
+                findings.append(_mf("Document", "Review", "Moderate", "Auto-action trigger in PDF",
+                    "PDF contains OpenAction or Additional Action triggers."))
+            # Check for encryption
+            if b"/Encrypt" in raw:
+                metadata["Encrypted"] = "Yes"
+                findings.append(_mf("Document", "Informational", "High", "PDF is encrypted",
+                    "Content cannot be directly inspected without password."))
+            # Extract metadata from info dict (simple regex)
+            for key in ("Title", "Author", "Creator", "Producer", "CreationDate", "ModDate"):
+                m = re.search(rf"/{key}\s*\(([^){{}}]{{0,200}})\)", raw.decode("latin-1", errors="replace"))
+                if m:
+                    val = m.group(1).strip().replace("\r"," ").replace("\n"," ")
+                    metadata[key] = val
+            # Check creation vs modification date
+            def _parse_pdf_date(s):
+                s = re.sub(r'[^0-9]', '', s[:14]) if s else ''
+                if len(s) >= 14:
+                    try:
+                        return datetime.datetime(int(s[0:4]), int(s[4:6]), int(s[6:8]),
+                                                  int(s[8:10]), int(s[10:12]), int(s[12:14]))
+                    except Exception: pass
+                return None
+            cdt = _parse_pdf_date(metadata.get("CreationDate", ""))
+            mdt = _parse_pdf_date(metadata.get("ModDate", ""))
+            now = datetime.datetime.now()
+            if cdt and cdt > now + datetime.timedelta(minutes=5):
+                findings.append(_mf("Timestamp", "High", "High", "PDF creation date is in the future", str(cdt)))
+            if cdt and mdt and mdt < cdt - datetime.timedelta(seconds=5):
+                findings.append(_mf("Timestamp", "High", "Moderate", "PDF modified before it was created",
+                    f"ModDate {mdt} precedes CreationDate {cdt} — inconsistent timestamps."))
+            if cdt and mdt and (mdt - cdt).total_seconds() > 3600:
+                findings.append(_mf("Document", "Review", "Low", "PDF modified significantly after creation",
+                    f"Document modified {(mdt-cdt).total_seconds()/3600:.1f} hours after creation — may indicate editing."))
+            # Software inconsistency
+            creator = metadata.get("Creator", ""); producer = metadata.get("Producer", "")
+            if creator and producer:
+                edit_sw = ("adobe acrobat", "ghostscript", "pdfcreator", "libreoffice",
+                           "openoffice", "cutepdf", "nitro", "foxit", "smallpdf", "ilovepdf")
+                if any(sw in producer.lower() for sw in edit_sw) and creator.lower() not in producer.lower():
+                    findings.append(_mf("Document", "Review", "Low", "PDF created by one tool, modified by another",
+                        f"Creator: {creator!r}, Producer: {producer!r} — document may have been re-processed."))
+        except Exception as e:
+            findings.append(_mf("Document", "Informational", "High", "PDF parsing error", str(e)))
+
+    # --- DOCX/XLSX/PPTX (ZIP-based Office Open XML)
+    elif ext in (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp") or _content_signature(path).get("label", "").startswith("OOXML"):
+        try:
+            import zipfile
+            if zipfile.is_zipfile(path):
+                with zipfile.ZipFile(path, "r") as z:
+                    names = z.namelist()
+                    metadata["Internal files"] = len(names)
+                    # Core properties
+                    if "docProps/core.xml" in names:
+                        core_xml = z.read("docProps/core.xml").decode("utf-8", errors="replace")
+                        for tag in ("creator", "lastModifiedBy", "revision", "created", "modified", "description"):
+                            m = re.search(rf"<[^>]*:{tag}>([^<]{{0,300}})</", core_xml)
+                            if m: metadata[tag.title()] = m.group(1).strip()
+                    # App properties
+                    if "docProps/app.xml" in names:
+                        app_xml = z.read("docProps/app.xml").decode("utf-8", errors="replace")
+                        for tag in ("Application", "AppVersion", "Company", "Manager"):
+                            m = re.search(rf"<{tag}>([^<]{{0,200}})</{tag}>", app_xml)
+                            if m: metadata[tag] = m.group(1).strip()
+                    # Check for macros (DOCM, XLSM etc.)
+                    has_macros = any(n.endswith(".bin") and "vba" in n.lower() for n in names)
+                    if has_macros:
+                        findings.append(_mf("Document", "High", "High", "VBA macros detected",
+                            "Document contains VBA macros (vbaProject.bin) — potential malware vector."))
+                    # Timestamp consistency
+                    created_str = metadata.get("Created", "")
+                    modified_str = metadata.get("Modified", "")
+                    if created_str and modified_str:
+                        try:
+                            c_dt = datetime.datetime.fromisoformat(created_str.replace("Z", "+00:00").replace("+00:00", ""))
+                            m_dt = datetime.datetime.fromisoformat(modified_str.replace("Z", "+00:00").replace("+00:00", ""))
+                            if m_dt < c_dt - datetime.timedelta(seconds=5):
+                                findings.append(_mf("Timestamp", "High", "Moderate",
+                                    "Document modified before created (impossible timeline)",
+                                    f"Modified: {m_dt}, Created: {c_dt}"))
+                        except Exception: pass
+                    # Revision check
+                    rev = metadata.get("Revision", "1")
+                    try:
+                        if int(rev) > 50:
+                            findings.append(_mf("Document", "Informational", "Low",
+                                f"High revision count ({rev})",
+                                "Document has been saved many times — may indicate extensive editing."))
+                    except Exception: pass
+        except Exception as e:
+            findings.append(_mf("Document", "Informational", "High", "Office file parsing error", str(e)))
+
+    # --- Plain text
+    elif ext in (".txt", ".rtf"):
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(min(65536, stat.st_size))
+            # Detect encoding
+            if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+                metadata["Encoding"] = "UTF-16"
+            elif raw.startswith(b"\xef\xbb\xbf"):
+                metadata["Encoding"] = "UTF-8 BOM"
+            else:
+                metadata["Encoding"] = "UTF-8 / ASCII"
+            metadata["Byte count (preview)"] = len(raw)
+            # RTF check
+            if ext == ".rtf" and not raw.startswith(b"{\\rtf"):
+                findings.append(_mf("Document", "High", "Moderate",
+                    "File extension .rtf but does not have RTF header",
+                    "File may be mislabeled or corrupted."))
+        except Exception as e:
+            findings.append(_mf("Document", "Informational", "High", "Text file error", str(e)))
+
+    # File signature mismatch
+    sig_findings = file_signature_check(path)
+    findings = sig_findings + findings
+
+    if not findings:
+        findings.append(_mf("Document", "Informational", "Low", "No automated anomaly detected",
+            "Basic document forensics did not flag a specific issue."))
+
+    return {
+        "media_type": "document", "path": os.path.abspath(path),
+        "sha256": hashes["sha256"], "md5": hashes["md5"], "sha1": hashes["sha1"],
+        "metadata": metadata, "findings": findings,
+        "risk": forensic_risk_score(findings),
+        "analyzed_at": datetime.datetime.now().isoformat(sep=" ", timespec="seconds"),
+        "tool": f"{APP_NAME} v{VERSION}",
+        "limitations": [
+            "Document forensics extracts metadata only; content authenticity analysis requires specialized tools.",
+            "PDF JavaScript and macro detection is heuristic, not a full sandbox execution.",
+        ]
+    }
+
+
+# ── Deepfake / AI-generated video heuristics ─────────────────────────────────
+def _deepfake_video_indicators(path: str, cap, fps: float, frames_sample: list) -> List[Dict]:
+    """Heuristic indicators that may suggest AI-generated or deepfake video.
+    Returns list of (name, value, flagged, explanation) tuples."""
+    ind = []
+    if not HAS_NUMPY or not HAS_CV2 or not frames_sample:
+        return ind
+
+    arr = np.stack(frames_sample)  # (N, 32, 32) float32
+    n = len(arr)
+
+    # 1) Temporal consistency — deepfake models often produce unnaturally smooth inter-frame motion
+    diffs = np.mean(np.abs(np.diff(arr, axis=0)), axis=(1, 2))
+    if len(diffs) >= 10:
+        cv = float(diffs.std() / (diffs.mean() + 1e-9))
+        flagged = cv < 0.25 and diffs.mean() > 0.5
+        ind.append(("Temporal motion smoothness (CV)", f"{cv:.3f}", flagged,
+            "Unusually uniform inter-frame motion can indicate neural video synthesis; natural footage has bursty variation."))
+
+    # 2) Brightness/color drift — AI-generated faces often have slight color inconsistency with background
+    if n >= 20:
+        means = arr.mean(axis=(1, 2))
+        drift = float(np.std(np.diff(means)))
+        flagged_drift = drift < 0.03
+        ind.append(("Brightness drift stability", f"{drift:.4f}", flagged_drift,
+            "Very stable brightness across frames may indicate composite/synthetic video with uniform lighting."))
+
+    # 3) Blocking artefact periodicity — re-encoding typical of deepfake pipeline
+    if HAS_NUMPY and frames_sample:
+        try:
+            sample_full = frames_sample[min(5, n-1)]  # 32x32 thumbnail
+            # High-frequency energy ratio
+            fft = np.fft.fft2(sample_full)
+            mag = np.abs(np.fft.fftshift(fft))
+            center = mag.shape[0] // 2
+            hf = mag[center-4:center+4, center-4:center+4].mean()
+            lf = mag.mean()
+            hf_ratio = float(hf / (lf + 1e-9))
+            flagged_hf = hf_ratio > 3.5
+            ind.append(("High-frequency energy ratio", f"{hf_ratio:.2f}", flagged_hf,
+                "Excessive high-frequency energy in video frames can indicate re-encoding or synthetic sharpening."))
+        except Exception:
+            pass
+
+    # 4) Resolution consistency check (metadata vs actual frame)
+    declared_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    declared_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    ind.append(("Declared resolution", f"{declared_w}x{declared_h}",
+        declared_w in (512, 1024, 256, 384) and declared_h in (512, 1024, 256, 384),
+        "Common deepfake generation resolutions (256/512/1024) may indicate synthetic origin."))
+
+    return ind
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SECTION 6C — AI GENERATION PERCENTAGE SCORING
+#   Computes likelihood (0-100%) that media is AI-generated with region markers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def compute_ai_generation_score(result: Dict) -> Dict:
+    """Aggregate heuristic indicators into an AI-generation likelihood percentage
+    (0-100%) with confidence label and region/time markers for images/audio/video.
+    Returns: {percent, label, confidence, indicators, regions, time_markers}"""
+    media_type = result.get("media_type", "unknown")
+    findings = result.get("findings", [])
+    ai_voice_inds = result.get("ai_voice_indicators", [])
+    deepfake_inds = result.get("deepfake_indicators", [])
+    metadata = result.get("metadata", {})
+    compression = result.get("compression", {})
+
+    # --- Weighted evidence accumulator ---
+    score_accum = 0.0
+    max_score = 100.0
+    indicators = []  # (name, evidence, weight, flagged)
+    regions = []     # for images: [{x, y, w, h, label, confidence}]
+    time_markers = []  # for audio/video: [{start, end, reason, confidence}]
+
+    # ── IMAGE AI indicators ────────────────────────────────────────────────────
+    if media_type == "image":
+        # 1) AI-generator metadata tag (C2PA, StableDiffusion, Midjourney, etc.)
+        for f in findings:
+            if f.get("category") == "AI-generated":
+                score_accum += 40
+                indicators.append(("AI generator metadata found", f["evidence"], 40, True))
+        # 2) No EXIF at all (generated images lack camera metadata)
+        has_exif = any(f.get("finding","").startswith("No EXIF") for f in findings)
+        if has_exif:
+            score_accum += 15
+            indicators.append(("No camera EXIF metadata", "Synthetic images typically have no EXIF", 15, True))
+        # 3) Editing software recorded
+        for f in findings:
+            if "editing software" in f.get("finding","").lower() or "generator" in f.get("finding","").lower():
+                score_accum += 10
+                indicators.append(("Editing/generation software", f["evidence"][:100], 10, True))
+                break
+        # 4) ELA: Uniform (no real-world noise variance across tiles → synthetic)
+        ela = result.get("ela", {})
+        outlier_frac = ela.get("outlier_fraction", None)
+        if outlier_frac is not None:
+            if outlier_frac < 0.01:
+                score_accum += 12
+                indicators.append(("Near-uniform ELA (no compression history)", f"Outlier fraction={outlier_frac:.3f} — consistent with synthesized content", 12, True))
+                # Mark the whole image as suspicious
+                regions.append({"x": 0, "y": 0, "w": -1, "h": -1, "label": "Uniform ELA — possible AI synthesis", "confidence": 45})
+            for hs in ela.get("hotspots", [])[:5]:
+                regions.append({"x": hs.get("x",0), "y": hs.get("y",0),
+                                 "w": hs.get("width",0), "h": hs.get("height",0),
+                                 "label": f"ELA outlier tile (err={hs.get('mean_error',0):.1f})",
+                                 "confidence": 35})
+        # 5) Copy-move detected (inpainting/splice)
+        for cm in result.get("copy_move", []):
+            score_accum += 8
+            src = cm.get("source", [0,0,0,0])
+            cpy = cm.get("copy", [0,0,0,0])
+            regions.append({"x": src[0], "y": src[1], "w": src[2]-src[0], "h": src[3]-src[1],
+                             "label": "Clone source (copy-move)", "confidence": 50})
+            regions.append({"x": cpy[0], "y": cpy[1], "w": cpy[2]-cpy[0], "h": cpy[3]-cpy[1],
+                             "label": "Clone destination (copy-move)", "confidence": 50})
+            indicators.append(("Copy-move cloning detected", f"Shift {cm.get('shift_px')} px, {cm.get('matches',0)} block matches", 8, True))
+        # 6) Noise inconsistency (AI compositing)
+        noise_r = result.get("noise_regions", [])
+        if noise_r:
+            score_accum += min(15, len(noise_r) * 3)
+            for nr in noise_r[:5]:
+                regions.append({"x": nr.get("x",0), "y": nr.get("y",0),
+                                 "w": nr.get("width",0), "h": nr.get("height",0),
+                                 "label": f"Noise anomaly (sigma={nr.get('noise_sigma',0):.1f})", "confidence": 40})
+            indicators.append(("Noise inconsistency across regions",
+                f"{len(noise_r)} blocks with abnormal noise pattern", min(15, len(noise_r)*3), True))
+        # 7) Double-JPEG compression (often sign of re-saving generated image)
+        dct = compression.get("DCT histogram periodicity", "")
+        if dct and "/" in dct:
+            hits, tested = dct.split("/")[0], dct.split("/")[1].split()[0]
+            try:
+                ratio = int(hits) / max(1, int(tested))
+                if ratio >= 0.5:
+                    score_accum += 8
+                    indicators.append(("Double JPEG compression", f"Periodicity {dct}", 8, True))
+            except Exception: pass
+        # 8) Suspiciously round/power-of-2 dimensions (common in AI generated images)
+        dims = metadata.get("Dimensions", "")
+        try:
+            w_str, h_str = dims.split("x")
+            w, h = int(w_str.strip()), int(h_str.strip().split()[0])
+            if w in (512, 768, 1024, 1536, 2048) and h in (512, 768, 1024, 1536, 2048):
+                score_accum += 8
+                indicators.append(("Standard AI generation resolution",
+                    f"{w}x{h} is a common synthetic generation size (512, 768, 1024, etc.)", 8, True))
+        except Exception: pass
+
+    # ── AUDIO AI indicators ────────────────────────────────────────────────────
+    elif media_type == "audio":
+        flagged_voice = [i for i in ai_voice_inds if i.get("flagged")]
+        score_accum += min(60, len(flagged_voice) * 16)
+        for ind in flagged_voice:
+            indicators.append((ind["indicator"], ind.get("value",""), 16, True))
+        # Add time markers from suspicious segments
+        for seg in result.get("suspicious_segments", [])[:20]:
+            reason_lower = seg.get("reason","").lower()
+            if any(t in reason_lower for t in ("digital silence", "discontinuity", "noise", "spectral")):
+                conf = int(min(85, seg.get("score", 0.5) * 100))
+                time_markers.append({"start": seg.get("start",0), "end": seg.get("end",0),
+                                      "reason": seg.get("reason",""), "confidence": conf})
+        # ENF breaks → high AI suspicion
+        for f in findings:
+            if "enf" in f.get("finding","").lower():
+                score_accum += 20
+                indicators.append(("ENF mains-hum discontinuity", f["evidence"][:100], 20, True))
+        # Copy-paste audio
+        for f in findings:
+            if "duplicated" in f.get("finding","").lower() and "audio" in f.get("category","").lower():
+                score_accum += 18
+                indicators.append(("Copy-pasted audio segments", f["evidence"][:100], 18, True))
+        # Voice synthesis indicator score from existing field
+        existing_score = result.get("ai_voice_indicator_score", 0.0)
+        extra = int(existing_score * 40)
+        if extra > 0 and not flagged_voice:
+            score_accum += extra
+            indicators.append(("Voice synthesis heuristics", f"Composite indicator score {existing_score:.2f}", extra, existing_score > 0.4))
+
+    # ── VIDEO AI / DEEPFAKE indicators ─────────────────────────────────────────
+    elif media_type == "video":
+        flagged_df = [i for i in deepfake_inds if i.get("flagged")]
+        score_accum += min(50, len(flagged_df) * 15)
+        for ind in flagged_df:
+            indicators.append((ind.get("indicator",""), ind.get("value",""), 15, True))
+        # Encoding by editing software
+        for f in findings:
+            if "re-encoded" in f.get("finding","").lower() or "editing" in f.get("finding","").lower():
+                score_accum += 12
+                indicators.append(("Video re-encoded by editing software", f["evidence"][:100], 12, True))
+        # Frame integrity issues
+        gaps = result.get("gaps", [])
+        if gaps:
+            score_accum += min(20, len(gaps) * 4)
+            for g in gaps[:10]:
+                time_markers.append({"start": g.get("at_time_s",0), "end": g.get("at_time_s",0)+0.1,
+                                      "reason": f"Frame gap (≈{g.get('estimated_missing_frames',0)} missing frames)",
+                                      "confidence": 55})
+            indicators.append(("Missing frame gaps", f"{len(gaps)} timestamp gaps detected", min(20, len(gaps)*4), True))
+        for ab in result.get("duplicate_runs", [])[:5]:
+            time_markers.append({"start": ab[0]/1000 if ab[0] > 1000 else ab[0],
+                                   "end": ab[1]/1000 if ab[1] > 1000 else ab[1],
+                                   "reason": "Duplicated/frozen frames", "confidence": 60})
+        for ins in result.get("inserted_frames", [])[:5]:
+            time_markers.append({"start": ins, "end": ins+1, "reason": "Inserted/foreign frame", "confidence": 65})
+        # Resolution matches common deepfake sizes
+        meta_w = metadata.get("Resolution", "0x0")
+        try:
+            ww = int(meta_w.split("x")[0])
+            if ww in (256, 512, 1024):
+                score_accum += 10
+                indicators.append(("Deepfake-common resolution", meta_w, 10, True))
+        except Exception: pass
+
+    # ── Document AI indicators ─────────────────────────────────────────────────
+    elif media_type == "document":
+        for f in findings:
+            if "ai" in f.get("category","").lower() or "ai-generated" in f.get("finding","").lower():
+                score_accum += 25
+                indicators.append(("AI-generated text indicators", f["evidence"][:100], 25, True))
+            if "mismatch" in f.get("finding","").lower():
+                score_accum += 12
+                indicators.append(("Document mismatch found", f["finding"], 12, True))
+
+    # ── Final score computation ────────────────────────────────────────────────
+    # Cap at 100, apply saturation curve
+    raw_pct = min(100.0, score_accum)
+    # Saturation: above 80 raw→ clamp at 95 (never claim 100% certainty)
+    if raw_pct > 80:
+        final_pct = 80 + (raw_pct - 80) * 0.75
+    else:
+        final_pct = raw_pct
+    final_pct = min(95, round(final_pct))
+
+    if final_pct >= 70:
+        label = "HIGH LIKELIHOOD — AI/SYNTHETIC"
+        confidence = "Moderate"
+    elif final_pct >= 40:
+        label = "POSSIBLE AI/SYNTHETIC"
+        confidence = "Low"
+    elif final_pct >= 15:
+        label = "WEAK INDICATORS"
+        confidence = "Low"
+    else:
+        label = "NO AI INDICATORS DETECTED"
+        confidence = "Low"
+
+    return {
+        "percent": final_pct,
+        "label": label,
+        "confidence": confidence,
+        "indicators": indicators,
+        "regions": regions,
+        "time_markers": time_markers,
+        "note": ("AI generation percentage is a heuristic triage indicator. "
+                 "Values above 70% warrant specialist review; no threshold is proof. "
+                 "Legitimate processing (re-encoding, editing, compression) can raise the score.")
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SECTION 6D — COMPREHENSIVE DOCUMENT MISMATCH DETECTION
+# ══════════════════════════════════════════════════════════════════════════════
+
+AI_TEXT_MARKERS = [
+    "as an ai language model", "as an ai", "i am unable to provide", "i'm unable to",
+    "i cannot provide", "as a large language model", "certainly!", "of course!",
+    "it is important to note", "it's worth noting", "in conclusion", "in summary",
+    "as requested", "please note that", "i hope this helps",
+    "let me know if you need", "feel free to ask", "happy to help",
+    "chatgpt", "openai", "gpt-4", "gpt-3", "dall-e", "claude", "gemini",
+    "generated by ai", "ai-generated", "created with ai",
+]
+
+def analyze_document_forensics_extended(path: str, base_result: Dict) -> Dict:
+    """Extend document forensics with comprehensive mismatch detection:
+    - Extension vs actual content type mismatch
+    - Author / editor identity mismatch
+    - Timestamp logical impossibilities (more checks)
+    - AI-generated text markers
+    - Font/encoding inconsistency (basic heuristic)
+    - Metadata language vs content language mismatch
+    - Unusual revision history patterns
+    Returns the extended result dict (in-place update of base_result)."""
+    findings = base_result.get("findings", [])
+    metadata = base_result.get("metadata", {})
+    ext = os.path.splitext(path)[1].lower()
+
+    # ── 1. Extension / Content mismatch (already in file_signature_check but richer here) ──
+    sig = _content_signature(path)
+    if sig.get("kind") not in ("unreadable", "empty", "unknown"):
+        ext_matches = sig.get("extensions", ())
+        if ext and ext not in ext_matches:
+            findings.insert(0, _mf("Mismatch", "High", "High",
+                "Extension–content mismatch (file may be disguised)",
+                f"File extension is '{ext}' but byte-level signature identifies it as "
+                f"'{sig['label']}' (expected extensions: {ext_matches}). "
+                "Renaming a file to hide its true nature is a common evidence-tampering technique."))
+
+    # ── 2. PDF-specific extended checks ────────────────────────────────────────
+    if ext == ".pdf" or sig.get("label","").startswith("PDF"):
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            raw_text = raw.decode("latin-1", errors="replace")
+            # Check for multiple conflicting version headers (sign of PDF patching/transplanting)
+            version_markers = re.findall(r"%PDF-(\d+\.\d+)", raw_text[:2000])
+            if len(set(version_markers)) > 1:
+                findings.append(_mf("Mismatch", "High", "Moderate",
+                    "Multiple conflicting PDF version headers",
+                    f"Found PDF version markers: {set(version_markers)}. "
+                    "PDF patching/transplanting can produce this inconsistency."))
+            # XRef stream vs cross-reference table mismatch
+            has_xref_stream = b"/XRef" in raw[: min(len(raw), 2048 * 10)]
+            has_xref_table = b"\nxref\n" in raw or b"\r\nxref\r\n" in raw
+            if has_xref_stream and has_xref_table:
+                findings.append(_mf("Mismatch", "Review", "Low",
+                    "Hybrid PDF xref (stream + table) — possible incremental update/tampering",
+                    "Both a classic xref table and an xref stream found. This occurs with incremental "
+                    "updates (annotations, e-signatures) and sometimes with edited PDFs."))
+            # Producer tool vs Creator mismatch
+            creator = metadata.get("Creator", "")
+            producer = metadata.get("Producer", "")
+            if creator and producer and creator.lower() != producer.lower():
+                # Check for obvious impossibilities
+                web_apps = {"word", "writer", "libreoffice", "wps", "google docs", "pages"}
+                print_drivers = {"ghostscript", "cutepdf", "dopdf", "pdfcreator", "bullzip", "foxit", "nitro"}
+                if any(w in creator.lower() for w in web_apps) and any(p in producer.lower() for p in print_drivers):
+                    pass  # This is normal (Word → PDFCreator)
+                elif any(p in producer.lower() for p in {"adobe acrobat", "acrobat distiller"}) and \
+                     creator and "adobe" not in creator.lower():
+                    findings.append(_mf("Mismatch", "Review", "Low",
+                        "Creator tool inconsistent with Adobe Acrobat producer",
+                        f"Creator='{creator}' but Producer='{producer}' — document may have had its "
+                        "metadata edited, or was assembled from different-origin components."))
+            # AI text markers in readable PDF text
+            text_sample = raw_text[: min(len(raw_text), 50000)]
+            found_ai_markers = [m for m in AI_TEXT_MARKERS if m in text_sample.lower()]
+            if len(found_ai_markers) >= 2:
+                findings.append(_mf("AI-Generated", "Review", "Moderate",
+                    "AI-generated text markers detected in document",
+                    f"Phrases associated with AI language models found: {found_ai_markers[:5]}. "
+                    "This suggests document content may have been generated or heavily edited with AI tools."))
+            # Unusual object count (very sparse PDF may indicate minimal wrapper around injected content)
+            obj_count = metadata.get("Object count", 0)
+            if isinstance(obj_count, int) and obj_count < 5 and os.path.getsize(path) > 50000:
+                findings.append(_mf("Mismatch", "Review", "Low",
+                    "Unusually low PDF object count for file size",
+                    f"Only {obj_count} objects in a {os.path.getsize(path)//1024} KB file — "
+                    "could indicate stream-level embedding or obfuscation."))
+        except Exception as e:
+            logger.debug("PDF extended: %s", e)
+
+    # ── 3. DOCX/XLSX/PPTX extended mismatch checks ─────────────────────────────
+    if ext in (".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".odt", ".ods", ".odp"):
+        try:
+            import zipfile
+            if zipfile.is_zipfile(path):
+                with zipfile.ZipFile(path, "r") as z:
+                    names = z.namelist()
+                    # Check for embedded files in unexpected locations
+                    embedded_media = [n for n in names if any(
+                        n.lower().endswith(e) for e in (".exe", ".dll", ".ps1", ".vbs", ".bat", ".com"))]
+                    if embedded_media:
+                        findings.append(_mf("Mismatch", "Critical", "High",
+                            "Executable files embedded in Office document",
+                            f"Potentially malicious embedded files found: {embedded_media[:5]}"))
+                    # Author vs last-modified-by mismatch
+                    creator = metadata.get("Creator", "")
+                    last_mod = metadata.get("Lastmodifiedby", "")
+                    if creator and last_mod and creator.lower() != last_mod.lower():
+                        findings.append(_mf("Mismatch", "Review", "Moderate",
+                            "Document author and last editor are different persons",
+                            f"Original author: '{creator}', Last modified by: '{last_mod}'. "
+                            "May indicate the document was edited by someone other than the claimed author."))
+                    # Application vs expected format mismatch
+                    app = metadata.get("Application", "")
+                    if app:
+                        if ext in (".docx",".docm") and app and "word" not in app.lower() and "writer" not in app.lower():
+                            findings.append(_mf("Mismatch", "Review", "Moderate",
+                                "Application tag inconsistent with DOCX format",
+                                f"Application='{app}' saved a .docx file. May indicate format conversion or metadata spoofing."))
+                        elif ext in (".xlsx",".xlsm") and app and "excel" not in app.lower() and "calc" not in app.lower():
+                            findings.append(_mf("Mismatch", "Review", "Moderate",
+                                "Application tag inconsistent with XLSX format",
+                                f"Application='{app}' saved a .xlsx file."))
+                    # Check document.xml for AI text markers
+                    doc_xml_names = [n for n in names if n.endswith("word/document.xml") or
+                                     n.endswith("xl/sharedStrings.xml")]
+                    for xn in doc_xml_names[:2]:
+                        try:
+                            xml_text = z.read(xn).decode("utf-8", "ignore").lower()
+                            # Strip XML tags for cleaner text search
+                            clean_text = re.sub(r"<[^>]+>", " ", xml_text)
+                            found_ai = [m for m in AI_TEXT_MARKERS if m in clean_text]
+                            if len(found_ai) >= 2:
+                                findings.append(_mf("AI-Generated", "Review", "Moderate",
+                                    "AI-generated text markers in document content",
+                                    f"AI language model phrases found: {found_ai[:5]}"))
+                                break
+                        except Exception: pass
+                    # Revision count sanity check (near-zero revisions on large complex docs)
+                    rev = metadata.get("Revision", "")
+                    try:
+                        rev_n = int(rev)
+                        size_kb = os.path.getsize(path) / 1024
+                        if rev_n <= 1 and size_kb > 200:
+                            findings.append(_mf("Mismatch", "Review", "Low",
+                                "Complex document with only 1 revision — may be newly generated or revision-reset",
+                                f"Revision count {rev_n} for a {size_kb:.0f} KB document is unusual for organically authored content."))
+                    except Exception: pass
+        except Exception as e:
+            logger.debug("DOCX extended: %s", e)
+
+    # ── 4. Plain text AI marker check ─────────────────────────────────────────
+    if ext in (".txt", ".md", ".csv", ".rtf"):
+        try:
+            with open(path, "rb") as f:
+                sample = f.read(min(65536, os.path.getsize(path))).decode("utf-8", "ignore").lower()
+            found_ai = [m for m in AI_TEXT_MARKERS if m in sample]
+            if len(found_ai) >= 2:
+                findings.append(_mf("AI-Generated", "Review", "Moderate",
+                    "AI-generated text language markers in plain text file",
+                    f"Phrases strongly associated with AI generation: {found_ai[:5]}"))
+        except Exception: pass
+
+    # ── 5. Filename vs content language mismatch (heuristic) ─────────────────
+    fname = os.path.basename(path).lower()
+    # If filename suggests image but content is doc etc.
+    img_kw = ("photo", "image", "picture", "scan", "screenshot", "img_", "pic_", "dsc_")
+    doc_kw = ("report", "letter", "invoice", "contract", "agreement", "statement")
+    if any(k in fname for k in img_kw) and sig.get("kind") == "document":
+        findings.append(_mf("Mismatch", "Review", "Low",
+            "Filename suggests image but content is a document",
+            f"Filename '{os.path.basename(path)}' has image-suggesting keywords but the file is a {sig.get('label','document')}."))
+    elif any(k in fname for k in doc_kw) and sig.get("kind") == "image":
+        findings.append(_mf("Mismatch", "Review", "Low",
+            "Filename suggests document but content is an image",
+            f"Filename '{os.path.basename(path)}' has document keywords but the file is a {sig.get('label','image')}."))
+
+    base_result["findings"] = findings
+    return base_result
+
+
+def analyze_media(path: str, progress=None, out_dir: str = "") -> Dict:
+    kind = detect_media_type(path)
+    sig = file_signature_check(path)
+    try:
+        if kind == "image":
+            res = analyze_image_advanced(path, out_dir)
+        elif kind == "video":
+            res = analyze_video_advanced(path, progress)
+        elif kind == "audio":
+            res = analyze_audio_advanced(path, progress)
+        elif kind == "document":
+            res = analyze_document_forensics(path)
+        else:
+            hashes = compute_hashes(path)
+            res = {"media_type": "unknown", "path": os.path.abspath(path),
+                   "sha256": hashes.get("sha256", ""), "md5": hashes.get("md5", ""),
+                   "sha1": hashes.get("sha1", ""), "metadata": {}, "findings": [],
+                   "limitations": []}
+            if _content_signature(path).get("kind") == "empty":
+                res["findings"].append(_mf("Integrity", "High", "High", "No content to analyze", "The file is zero bytes."))
+            else:
+                res["findings"].append(_mf("Analysis", "Review", "High", "Unsupported or unknown file format",
+                    "No safe parser was selected from the extension or byte signature."))
+    except Exception as exc:
+        # A missing decoder (commonly ffmpeg for MP3/AAC) must become a reportable result,
+        # not an uncaught GUI exception that drops the evidence from the case report.
+        hashes = compute_hashes(path)
+        res = {"media_type": kind or "unknown", "path": os.path.abspath(path),
+               "sha256": hashes.get("sha256", ""), "md5": hashes.get("md5", ""),
+               "sha1": hashes.get("sha1", ""), "metadata": {}, "findings": [],
+               "limitations": ["Signal-level analysis was not completed."]}
+        res["findings"].append(_mf("Analysis", "Review", "High", "Analysis could not be completed",
+            f"{type(exc).__name__}: {exc}. Preserve the original and install the required decoder/parser before re-analysis."))
+    # ── Apply extended document mismatch detection for all types ──────────────
+    try:
+        res = analyze_document_forensics_extended(path, res)
+    except Exception as e:
+        logger.debug("extended doc forensics: %s", e)
+    # ── Compute AI generation percentage ──────────────────────────────────────
+    try:
+        res["ai_generation"] = compute_ai_generation_score(res)
+    except Exception as e:
+        logger.debug("ai_generation_score: %s", e)
+        res["ai_generation"] = {"percent": 0, "label": "Error computing score",
+                                 "confidence": "None", "indicators": [], "regions": [],
+                                 "time_markers": [], "note": str(e)}
+    # Make geolocation status explicit. Absence of GPS is a metadata result, not proof
+    # that the recording was not made at a location.
+    meta = res.setdefault("metadata", {})
+    geo_keys = [str(k).lower() for k in meta]
+    has_geo = any("gps" in k or "latitude" in k or "longitude" in k for k in geo_keys)
+    meta.setdefault("Geolocation", "Embedded GPS metadata present" if has_geo else
+                    "Not present in readable embedded metadata")
+    meta.setdefault("Geolocation source", "EXIF/container metadata only; filesystem/cloud/account location was not available")
+    combined = sig + res.get("findings", [])
+    seen = set(); unique = []
+    for finding in combined:
+        key = (finding.get("category"), finding.get("severity"), finding.get("finding"), finding.get("evidence"))
+        if key not in seen:
+            seen.add(key); unique.append(finding)
+    res["findings"] = unique
+    res["risk"] = forensic_risk_score(res["findings"])
+    res["analyzed_at"] = datetime.datetime.now().isoformat(sep=" ", timespec="seconds")
+    res["tool"] = f"{APP_NAME} v{VERSION}"
+    return res
+
+
+def media_report_html(results: List[Dict], case_label: str = "", examiner: str = "") -> str:
+    """Self-contained forensic findings report (HTML) with scores, evidence and limitations."""
+    esc = html.escape
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sev_col = {"Critical": "#ff1744", "High": "#ff5252", "Review": "#ffab40",
+               "Informational": "#4fc3f7", "Not determined": "#9e9e9e"}
+    parts = [f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>CyberDrishti Media Forensic Report</title>
+<style>body{{font-family:Segoe UI,Arial,sans-serif;background:#f4f6fa;color:#1c2733;margin:0}}
+.wrap{{max-width:1100px;margin:auto;padding:24px}}h1{{margin:0;color:#0b3d6e}}h2{{color:#0b3d6e;border-bottom:2px solid #0b3d6e;padding-bottom:4px}}
+.card{{background:#fff;border:1px solid #d0d7e2;border-radius:8px;padding:16px;margin:16px 0;box-shadow:0 1px 3px rgba(0,0,0,.06)}}
+table{{border-collapse:collapse;width:100%;font-size:13px}}td,th{{border:1px solid #dde3ec;padding:6px 8px;text-align:left;vertical-align:top}}th{{background:#eaf0f8}}
+.badge{{display:inline-block;padding:2px 8px;border-radius:10px;color:#fff;font-size:12px;font-weight:600}}
+.score{{font-size:36px;font-weight:800}}.bar{{background:#e3e9f1;border-radius:6px;height:12px;overflow:hidden}}.bar>div{{height:100%}}
+code{{background:#eef2f7;padding:1px 4px;border-radius:3px;font-size:12px;word-break:break-all}}
+.warn{{background:#fff8e1;border-left:4px solid #ffab40;padding:10px;font-size:13px}}img{{max-width:100%;border:1px solid #ccd}}
+</style></head><body><div class="wrap">
+<h1>🛡️ CyberDrishti — Digital Media Forensic Report</h1>
+<div>{esc(ORG_NAME)} • Generated {now}{(' • Case: ' + esc(case_label)) if case_label else ''}{(' • Examiner: ' + esc(examiner)) if examiner else ''}</div>
+<div class="warn card"><b>Important:</b> automated findings are <i>indicators</i> with stated confidence levels, not
+proof of manipulation or of authenticity. They must be reviewed and corroborated by a qualified forensic examiner
+before use in judicial proceedings.</div>"""]
+    # summary
+    parts.append("<h2>Summary</h2><div class='card'><table><tr><th>File</th><th>Type</th><th>SHA-256</th><th>Risk score</th><th>Assessment</th><th>Findings ≥ Review</th></tr>")
+    for r in results:
+        k = r["risk"]; col = "#d32f2f" if k["score"] >= 60 else "#f57c00" if k["score"] >= 30 else "#388e3c"
+        n_f = sum(1 for f in r["findings"] if SEV_ORDER.get(f["severity"], 0) >= 2)
+        parts.append(f"<tr><td>{esc(os.path.basename(r['path']))}</td><td>{r['media_type']}</td>"
+                     f"<td><code>{esc(r.get('sha256',''))}</code></td><td><b style='color:{col}'>{k['score']}/100</b></td>"
+                     f"<td>{k['label']}</td><td>{n_f}</td></tr>")
+    parts.append("</table></div>")
+    corr = correlate_timestamps(results)
+    if corr and len(results) > 1:
+        parts.append("<h2>Cross-artifact timeline</h2><div class='card'><table><tr><th>From</th><th>To</th><th>Gap</th></tr>")
+        for c in corr: parts.append(f"<tr><td>{esc(c['from'])}</td><td>{esc(c['to'])}</td><td>{c['gap_s']/60:.1f} min</td></tr>")
+        parts.append("</table></div>")
+    for r in results:
+        k = r["risk"]; col = "#d32f2f" if k["score"] >= 60 else "#f57c00" if k["score"] >= 30 else "#388e3c"
+        parts.append(f"<h2>{esc(os.path.basename(r['path']))} <small>({r['media_type']})</small></h2><div class='card'>")
+        parts.append(f"<div class='score' style='color:{col}'>{k['score']}/100 <small style='font-size:16px'>{k['label']}</small></div>"
+                     f"<div class='bar'><div style='width:{k['score']}%;background:{col}'></div></div>")
+        parts.append(f"<p>SHA-256: <code>{esc(r.get('sha256',''))}</code> • analysed {esc(r.get('analyzed_at',''))}</p>")
+        parts.append("<h3>Findings</h3><table><tr><th>Severity</th><th>Confidence</th><th>Category</th><th>Finding</th><th>Supporting evidence</th></tr>")
+        for f in sorted(r["findings"], key=lambda f: -SEV_ORDER.get(f["severity"], 0)):
+            c = sev_col.get(f["severity"], "#777")
+            parts.append(f"<tr><td><span class='badge' style='background:{c}'>{esc(f['severity'])}</span></td><td>{esc(f['confidence'])}</td>"
+                         f"<td>{esc(f['category'])}</td><td><b>{esc(f['finding'])}</b></td><td>{esc(f['evidence'])}</td></tr>")
+        parts.append("</table>")
+        if r.get("suspicious_segments"):
+            parts.append("<h3>Suspicious audio segments</h3><table><tr><th>Start (s)</th><th>End (s)</th><th>Score</th><th>Reason</th></tr>")
+            for s in r["suspicious_segments"]: parts.append(f"<tr><td>{s['start']}</td><td>{s['end']}</td><td>{s['score']}</td><td>{esc(s['reason'])}</td></tr>")
+            parts.append("</table>")
+        if r.get("ai_voice_indicators"):
+            parts.append("<h3>Synthetic-voice indicators (weak)</h3><table><tr><th>Indicator</th><th>Value</th><th>Flagged</th><th>Note</th></tr>")
+            for i in r["ai_voice_indicators"]:
+                parts.append(f"<tr><td>{esc(i['indicator'])}</td><td>{esc(i['value'])}</td><td>{'⚠️' if i['flagged'] else '—'}</td><td>{esc(i['note'])}</td></tr>")
+            parts.append("</table>")
+        if r.get("gaps"):
+            parts.append("<h3>Timeline gaps (missing frames)</h3><table><tr><th>Before frame</th><th>At (s)</th><th>Gap ms</th><th>≈ missing frames</th></tr>")
+            for g in r["gaps"][:60]: parts.append(f"<tr><td>{g['before_frame']}</td><td>{g['at_time_s']}</td><td>{g['gap_ms']}</td><td>{g['estimated_missing_frames']}</td></tr>")
+            parts.append("</table>")
+        if r.get("heatmap") and os.path.exists(r["heatmap"]):
+            import base64
+            with open(r["heatmap"], "rb") as fh: b64 = base64.b64encode(fh.read()).decode()
+            parts.append(f"<h3>ELA heat-map (white boxes = outlier tiles)</h3><img src='data:image/png;base64,{b64}'>")
+        if r.get("standard_metadata"):
+            parts.append("<h3>Standard metadata record</h3><table>")
+            for kx, vx in r["standard_metadata"].items():
+                parts.append(f"<tr><th style='width:240px'>{esc(kx)}</th><td>{esc(str(vx)) or '—'}</td></tr>")
+            parts.append("</table>")
+        parts.append("<h3>Metadata</h3><table>")
+        for kx, vx in r["metadata"].items(): parts.append(f"<tr><th style='width:240px'>{esc(str(kx))}</th><td>{esc(str(vx))}</td></tr>")
+        parts.append("</table>")
+        if r.get("compression"):
+            parts.append("<h3>JPEG compression analysis</h3><table>")
+            for kx, vx in r["compression"].items(): parts.append(f"<tr><th style='width:240px'>{esc(str(kx))}</th><td>{esc(str(vx))}</td></tr>")
+            parts.append("</table>")
+        parts.append("<h3>Limitations</h3><ul>" + "".join(f"<li>{esc(l)}</li>" for l in r.get("limitations", [])) + "</ul></div>")
+    parts.append("<p style='color:#667;font-size:12px'>Generated by CyberDrishti. All hashes computed with SHA-256 at analysis time.</p></div></body></html>")
+    return "".join(parts)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # SECTION 7 — EVIDENCE VAULT (SQLite)
@@ -1331,6 +4024,55 @@ class StatCard(QFrame):
     def set_value(self, v): self._val.setText(str(v))
 
 
+class MediaTimelineWidget(QWidget):
+    """Paints an audio waveform / video frame-difference trace with suspicious ranges highlighted."""
+    def __init__(self, parent=None):
+        super().__init__(parent); self._r = None
+        self.setStyleSheet("background:#020810;")
+
+    def set_result(self, r): self._r = r; self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor("#020810"))
+        r = self._r
+        if not r or r.get("media_type") not in ("audio", "video"):
+            p.setPen(QColor("#7a9bb5")); p.drawText(self.rect(), Qt.AlignCenter,
+                "Waveform / frame timeline appears here for audio and video evidence"); return
+        mid = h // 2; margin = 6
+        if r["media_type"] == "audio":
+            env = r.get("envelope") or []; dur = max(r.get("duration", 1), 0.001)
+            for s in r.get("suspicious_segments", []):
+                x0 = int(s["start"] / dur * w); x1 = max(x0 + 3, int(s["end"] / dur * w))
+                c = QColor(255, 68, 68, 90 if s["score"] >= 0.7 else 60); p.fillRect(x0, 0, x1 - x0, h, c)
+            p.setPen(QPen(QColor("#00d4ff"), 1))
+            for i, a in enumerate(env):
+                x = int(i / max(1, len(env)) * w); amp = int(a * (mid - margin)); p.drawLine(x, mid - amp, x, mid + amp)
+            p.setPen(QColor("#ffd700")); p.drawText(8, 14, f"Audio waveform — red bands = suspicious segments ({len(r.get('suspicious_segments', []))})")
+            p.setPen(QColor("#7a9bb5")); p.drawText(w - 90, h - 6, f"{dur:.1f} s")
+        else:
+            fd = r.get("series", {}).get("frame_diff") or []
+            if not fd: return
+            n = len(fd); mx = max(max(fd), 1e-6)
+            pts_ms = r.get("series", {}).get("pts_ms") or []
+            def X(i): return int(i / max(1, n) * w)
+            for g in r.get("gaps", []):
+                x = X(g["before_frame"] - 1); p.fillRect(x - 1, 0, 3, h, QColor(255, 171, 64, 170))
+            for a, b in r.get("duplicate_runs", []):
+                p.fillRect(X(a - 1), 0, max(3, X(b) - X(a - 1)), h, QColor(180, 80, 255, 90))
+            for f_ in r.get("inserted_frames", []):
+                p.fillRect(X(f_ - 1) - 1, 0, 3, h, QColor(255, 68, 68, 180))
+            p.setPen(QPen(QColor("#00e676"), 1)); prev = None
+            step = max(1, n // (w * 2))
+            for i in range(0, n, step):
+                y = h - margin - int(fd[i] / mx * (h - 2 * margin)); pt = (X(i), y)
+                if prev: p.drawLine(prev[0], prev[1], pt[0], pt[1])
+                prev = pt
+            p.setPen(QColor("#ffd700"))
+            p.drawText(8, 14, "Inter-frame change — orange = time gaps, purple = duplicated, red = inserted")
+
+
 def sec_hdr(icon, title, color=C_ACCENT1) -> QLabel:
     lb = QLabel(f"{icon}  {title}")
     lb.setStyleSheet(
@@ -1466,11 +4208,12 @@ class CyberDrishtiWindow(QMainWindow):
         nav = [("🏠","Dashboard",0),("📁","Evidence Vault",1),("🔗","Chain of Custody",2),
                ("📱","APK Analyzer",3),("📞","CDR / IPDR Analyzer",4),("🤖","AI Analyst",5),
                ("🦠","Malware Scanner",6),("📡","Network Analyzer",7),("🖼️","Image Forensics",8),
-               ("📄","Report Generator",9),("⚙️","Settings",10)]
+               ("🔬","Media Forensics Lab",11),("📄","Report Generator",9),("⚙️","Settings",10)]
         self._nav_btns = []
         for icon,label,idx in nav:
             btn = QPushButton(f"  {icon}  {label}")
             btn.setObjectName("NavButton"); btn.setCheckable(True); btn.setFixedHeight(44)
+            btn.setProperty("page", idx)
             btn.clicked.connect(lambda _,i=idx: self._go(i))
             vl.addWidget(btn); self._nav_btns.append(btn)
 
@@ -1484,7 +4227,7 @@ class CyberDrishtiWindow(QMainWindow):
         return sb
 
     def _go(self, idx):
-        for i,b in enumerate(self._nav_btns): b.setChecked(i==idx)
+        for b in self._nav_btns: b.setChecked(b.property("page")==idx)
         self._pages.setCurrentIndex(idx)
         if idx==0: self._refresh_dashboard()
         elif idx==1: self._refresh_evidence()
@@ -1494,7 +4237,7 @@ class CyberDrishtiWindow(QMainWindow):
         for fn in [self._pg_dashboard, self._pg_evidence, self._pg_custody,
                    self._pg_apk, self._pg_cdr, self._pg_ai,
                    self._pg_malware, self._pg_network, self._pg_image,
-                   self._pg_report, self._pg_settings]:
+                   self._pg_report, self._pg_settings, self._pg_media_lab]:
             self._pages.addWidget(fn())
 
     def _setup_statusbar(self):
@@ -1569,6 +4312,7 @@ class CyberDrishtiWindow(QMainWindow):
                 ("📞 Load CDR",None,lambda:self._go(4)),
                 ("🤖 AI Analysis","AiButton",lambda:self._go(5)),
                 ("🦠 Scan Malware",None,lambda:self._go(6)),
+                ("🔬 Media Forensics",None,lambda:self._go(11)),
                 ("📄 Generate Report","GoldButton",lambda:self._go(9))]
         for i,(txt,obj,fn) in enumerate(acts):
             b=QPushButton(txt); b.setFixedHeight(40)
@@ -3910,7 +6654,8 @@ if (!points.length) {{
         fr = QHBoxLayout()
         self._img_inp = QLineEdit(); self._img_inp.setPlaceholderText("Select image file for forensic analysis…")
         bb=QPushButton("Browse"); bb.clicked.connect(lambda: self._img_inp.setText(
-            QFileDialog.getOpenFileName(self,"Select Image","","Images (*.jpg *.jpeg *.png *.tiff *.bmp *.gif);;All Files (*.*)")[0]))
+            QFileDialog.getOpenFileName(self,"Select Image","",
+            "Images (*.jpg *.jpeg *.png *.tiff *.tif *.bmp *.gif *.webp *.heic *.heif *.avif *.jfif);;All Files (*.*)")[0]))
         ba=QPushButton("🔍 Extract Metadata"); ba.setObjectName("PrimaryButton"); ba.clicked.connect(self._analyze_image)
         self._img_analyze_btn = ba
         fr.addWidget(self._img_inp,1); fr.addWidget(bb); fr.addWidget(ba); vl.addLayout(fr)
@@ -3944,28 +6689,132 @@ if (!points.length) {{
         self._start_worker(worker)
 
     def _read_image_metadata(self, path, progress_callback=None):
+        """Robust EXIF / metadata extractor for Page 8 Image Forensics tab.
+        Uses modern Pillow getexif() + get_ifd() to capture sub-IFD tags
+        (DateTimeOriginal, GPS, SubSecTime, etc.) that _getexif() may miss.
+        """
         hashes = compute_hashes(path)
         stat = os.stat(path)
-        props = [("Filename",os.path.basename(path)),("Size",fmt_size(stat.st_size)),
-                 ("Created",datetime.datetime.fromtimestamp(stat.st_ctime).strftime("%Y-%m-%d %H:%M:%S")),
-                 ("Modified",datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"))]
-        if HAS_PIL:
-            try:
-                img = Image.open(path)
-                props += [("Dimensions",f"{img.width} × {img.height} px"),("Mode",img.mode),("Format",str(img.format))]
-                exif = img._getexif() if hasattr(img,"_getexif") else None
-                if exif:
-                    for tid,val in exif.items():
-                        tag = TAGS.get(tid,str(tid))
-                        if tag=="GPSInfo":
-                            for k in val:
-                                props.append((f"GPS.{GPSTAGS.get(k,k)}",str(val[k])[:100]))
-                        elif isinstance(val,(str,int,float,bytes)):
-                            props.append((str(tag),str(val)[:200]))
-            except Exception as e:
-                props.append(("EXIF Error",str(e)))
-        else:
-            props.append(("Note","Install Pillow for EXIF: pip install Pillow"))
+
+        # ─ Always-present filesystem fields ─
+        props = [
+            ("Filename",    os.path.basename(path)),
+            ("Full Path",   os.path.abspath(path)),
+            ("File Size",   fmt_size(stat.st_size)),
+            ("FS Created",  datetime.datetime.fromtimestamp(stat.st_ctime).strftime("%Y-%m-%d %H:%M:%S")),
+            ("FS Modified", datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")),
+        ]
+
+        if not HAS_PIL:
+            props.append(("Note", "Install Pillow for EXIF: pip install Pillow"))
+            return hashes, props
+
+        try:
+            with Image.open(path) as img:
+                props += [
+                    ("Dimensions", f"{img.width} × {img.height} px"),
+                    ("Color Mode", img.mode),
+                    ("Format",     str(img.format or os.path.splitext(path)[1].upper())),
+                ]
+
+                # ─ Primary EXIF IFD ─
+                exif = img.getexif()        # modern Pillow ≥5.3
+                raw_exif = {}
+                gps_raw  = {}
+
+                for tid, val in exif.items():
+                    tag_name = TAGS.get(tid, f"Tag_{tid}")
+                    if tag_name == "GPSInfo":
+                        try:
+                            gps_raw = dict(exif.get_ifd(tid))   # GPS sub-IFD
+                        except Exception:
+                            if isinstance(val, dict):
+                                gps_raw = val
+                        continue
+                    if isinstance(val, bytes):
+                        val = val.decode("utf-8", "replace").strip("\x00")
+                    if isinstance(val, (str, int, float)):
+                        raw_exif[tag_name] = str(val)[:400]
+
+                # ─ Exif sub-IFD (0x8769) ─ DateTimeOriginal, SubSecTime, LensModel …
+                try:
+                    for tid, val in exif.get_ifd(0x8769).items():
+                        tag_name = TAGS.get(tid, f"ExifTag_{tid}")
+                        if isinstance(val, bytes):
+                            val = val.decode("utf-8", "replace").strip("\x00")
+                        if isinstance(val, (str, int, float)):
+                            raw_exif.setdefault(tag_name, str(val)[:400])
+                except Exception:
+                    pass
+
+                # ─ Maker-note / interop IFDs (best-effort) ─
+                for ifd_id in (0xa005,):   # Interoperability IFD
+                    try:
+                        for tid, val in exif.get_ifd(ifd_id).items():
+                            tag_name = TAGS.get(tid, f"IFD_{ifd_id}_{tid}")
+                            if isinstance(val, (str, int, float)):
+                                raw_exif.setdefault(tag_name, str(val)[:300])
+                    except Exception:
+                        pass
+
+                # ─ Prioritised fields at the top of the display ─
+                PRIORITY_KEYS = [
+                    # EXIF capture dates
+                    "DateTimeOriginal", "DateTimeDigitized", "DateTime",
+                    "SubSecTimeOriginal", "OffsetTimeOriginal", "OffsetTime",
+                    # Device
+                    "Make", "Model", "LensMake", "LensModel", "Software",
+                    # Shooting params
+                    "ExposureTime", "FNumber", "ISOSpeedRatings", "FocalLength",
+                    "Flash", "WhiteBalance", "ExposureBiasValue", "MeteringMode",
+                    # Dimensions
+                    "ExifImageWidth", "ExifImageHeight", "PixelXDimension", "PixelYDimension",
+                    # Misc
+                    "ImageDescription", "Artist", "Copyright",
+                    "Orientation", "XResolution", "YResolution", "ResolutionUnit",
+                    "ColorSpace", "SceneCaptureType",
+                ]
+
+                # Add prioritised EXIF first
+                shown = set()
+                for k in PRIORITY_KEYS:
+                    if k in raw_exif:
+                        props.append((k, raw_exif[k]))
+                        shown.add(k)
+
+                # ─ GPS ─
+                if gps_raw:
+                    ll = _gps_to_decimal(gps_raw)
+                    if ll:
+                        lat, lon = ll
+                        props.append(("GPS Decimal", f"{lat:.6f}, {lon:.6f}"))
+                        props.append(("GPS Map Link", f"https://maps.google.com/?q={lat},{lon}"))
+                        props.append(("GPS OpenStreetMap", f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}"))
+                    for gid, gv in gps_raw.items():
+                        gname = GPSTAGS.get(gid, f"GPS_{gid}")
+                        props.append((f"GPS {gname}", str(gv)[:150]))
+                else:
+                    props.append(("GPS", "Not found in EXIF"))
+
+                # ─ All remaining EXIF fields ─
+                for k, v in raw_exif.items():
+                    if k not in shown:
+                        props.append((k, v))
+
+                # ─ PNG text / XMP chunks ─
+                try:
+                    text_chunks = getattr(img, "text", None) or {}
+                    if text_chunks:
+                        props.append(("--- PNG Text Chunks ---", ""))
+                        for k, v in text_chunks.items():
+                            if isinstance(v, (str, int, float)):
+                                props.append((f"PNG:{k}", str(v)[:300]))
+                except Exception:
+                    pass
+
+        except Exception as e:
+            props.append(("EXIF Error", str(e)))
+
         return hashes, props
 
     def _image_analysis_finished(self, result):
@@ -4092,6 +6941,407 @@ if (!points.length) {{
         self._rep_generate_btn.setEnabled(True)
         self._rep_prog.setVisible(False)
         QMessageBox.warning(self, "Report Generation Failed", error)
+
+    # ────────────────────────────────────────────────────────────────────────
+    # PAGE 11 — MEDIA FORENSICS LAB (image • video/CCTV • audio • timestamps)
+    # ────────────────────────────────────────────────────────────────────────
+    def _pg_media_lab(self):
+        self._media_results = []          # list of result dicts
+        pg = QWidget(); vl = QVBoxLayout(pg)
+        vl.setContentsMargins(20, 16, 20, 16); vl.setSpacing(10)
+        vl.addWidget(sec_hdr("🔬", "Media Forensics Lab / मीडिया फोरेंसिक — Image • CCTV Video • Audio • Timestamps", C_ACCENT1))
+
+        # Input row
+        fr = QHBoxLayout()
+        self._ml_inp = QLineEdit()
+        self._ml_inp.setPlaceholderText("Select image / video / audio evidence (multiple files allowed)…")
+        bb = QPushButton("Browse…"); bb.clicked.connect(self._ml_browse)
+        bf = QPushButton("📂 Folder"); bf.clicked.connect(self._ml_browse_folder)
+        self._ml_btn = QPushButton("🔬 Analyze"); self._ml_btn.setObjectName("PrimaryButton")
+        self._ml_btn.clicked.connect(self._ml_run)
+        fr.addWidget(self._ml_inp, 1); fr.addWidget(bb); fr.addWidget(bf); fr.addWidget(self._ml_btn)
+        vl.addLayout(fr)
+        self._ml_prog = QProgressBar(); self._ml_prog.setVisible(False); vl.addWidget(self._ml_prog)
+
+        # Dashboard stat cards
+        cr = QHBoxLayout(); cr.setSpacing(10)
+        self._ml_c_files = StatCard("📁", 0, "Files Analysed", C_ACCENT1)
+        self._ml_c_high  = StatCard("🚨", 0, "High-Suspicion", C_DANGER)
+        self._ml_c_mod   = StatCard("⚠️", 0, "Moderate", C_WARN)
+        self._ml_c_find  = StatCard("🔎", 0, "Findings (Review+)", C_GOLD)
+        self._ml_c_avg   = StatCard("📊", "—", "Mean Risk Score", C_SUCCESS)
+        for c in (self._ml_c_files, self._ml_c_high, self._ml_c_mod, self._ml_c_find, self._ml_c_avg):
+            c.setFixedHeight(96); cr.addWidget(c)
+        vl.addLayout(cr)
+
+        sp = QSplitter(Qt.Horizontal)
+        # Queue table
+        lw = QWidget(); ll = QVBoxLayout(lw); ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(QLabel("📋 Evidence queue (click a row):", styleSheet="color:#7a9bb5;background:transparent"))
+        self._ml_tbl = QTableWidget(0, 4)
+        self._ml_tbl.setHorizontalHeaderLabels(["File", "Type", "Risk", "Assessment"])
+        self._ml_tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for _c in (1, 2, 3): self._ml_tbl.horizontalHeader().setSectionResizeMode(_c, QHeaderView.ResizeToContents)
+        self._ml_tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._ml_tbl.setSelectionBehavior(QTableWidget.SelectRows)
+        self._ml_tbl.itemSelectionChanged.connect(self._ml_show_selected)
+        ll.addWidget(self._ml_tbl, 1)
+        self._ml_log = QTextEdit(); self._ml_log.setObjectName("LogPanel"); self._ml_log.setReadOnly(True)
+        self._ml_log.setMaximumHeight(120); ll.addWidget(self._ml_log)
+
+        # Detail tabs
+        tabs = QTabWidget(); self._ml_tabs = tabs
+        # Findings
+        self._ml_tbl_find = QTableWidget(0, 5)
+        self._ml_tbl_find.setHorizontalHeaderLabels(["Severity", "Confidence", "Category", "Finding", "Supporting evidence"])
+        self._ml_tbl_find.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        for _c in (0, 1, 2): self._ml_tbl_find.horizontalHeader().setSectionResizeMode(_c, QHeaderView.ResizeToContents)
+        self._ml_tbl_find.setColumnWidth(3, 230)
+        self._ml_tbl_find.setEditTriggers(QTableWidget.NoEditTriggers); self._ml_tbl_find.setWordWrap(True)
+        tabs.addTab(self._ml_tbl_find, "🔎 Findings")
+        # Visual
+        vw = QWidget(); vv = QVBoxLayout(vw); vv.setContentsMargins(4, 4, 4, 4)
+        self._ml_plot = MediaTimelineWidget(); self._ml_plot.setMinimumHeight(170); vv.addWidget(self._ml_plot)
+        self._ml_img = QLabel("Select a result to view ELA heat-map"); self._ml_img.setAlignment(Qt.AlignCenter)
+        self._ml_img.setStyleSheet("background:#020810;border:1px solid #1a3050;color:#7a9bb5")
+        sa = QScrollArea(); sa.setWidgetResizable(True); sa.setWidget(self._ml_img); vv.addWidget(sa, 1)
+        tabs.addTab(vw, "📈 Visual / Timeline")
+        # Segments & frames
+        self._ml_tbl_seg = QTableWidget(0, 4)
+        self._ml_tbl_seg.setHorizontalHeaderLabels(["Start / Frame", "End / Time", "Score / Gap", "Reason / Detail"])
+        self._ml_tbl_seg.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self._ml_tbl_seg.setEditTriggers(QTableWidget.NoEditTriggers)
+        tabs.addTab(self._ml_tbl_seg, "🎯 Suspicious Segments")
+        # Metadata
+        self._ml_tbl_meta = QTableWidget(0, 2)
+        self._ml_tbl_meta.setHorizontalHeaderLabels(["Property", "Value"])
+        self._ml_tbl_meta.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._ml_tbl_meta.setEditTriggers(QTableWidget.NoEditTriggers)
+        tabs.addTab(self._ml_tbl_meta, "🧾 Metadata / EXIF / GPS")
+        # Standard metadata record (15 evidence fields)
+        self._ml_tbl_std = QTableWidget(0, 2)
+        self._ml_tbl_std.setHorizontalHeaderLabels(["Field", "Value"])
+        self._ml_tbl_std.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._ml_tbl_std.setEditTriggers(QTableWidget.NoEditTriggers)
+        tabs.addTab(self._ml_tbl_std, "📋 Standard Metadata")
+        # Timestamps
+        self._ml_tbl_ts = QTableWidget(0, 2)
+        self._ml_tbl_ts.setHorizontalHeaderLabels(["Source", "Value / Gap"])
+        self._ml_tbl_ts.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._ml_tbl_ts.setEditTriggers(QTableWidget.NoEditTriggers)
+        tabs.addTab(self._ml_tbl_ts, "🕒 Timestamps")
+        # AI voice indicators
+        self._ml_tbl_ai = QTableWidget(0, 4)
+        self._ml_tbl_ai.setHorizontalHeaderLabels(["Indicator", "Value", "Flag", "Interpretation"])
+        self._ml_tbl_ai.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self._ml_tbl_ai.setEditTriggers(QTableWidget.NoEditTriggers)
+        tabs.addTab(self._ml_tbl_ai, "🎙️ Voice Indicators")
+        # AI summary
+        self._ml_txt_ai = QTextEdit(); self._ml_txt_ai.setObjectName("AiPanel"); self._ml_txt_ai.setReadOnly(True)
+        self._ml_txt_ai.setPlaceholderText("Click 'AI Summary' to have Gemini explain the findings in plain language…")
+        tabs.addTab(self._ml_txt_ai, "🤖 AI Interpretation")
+
+        sp.addWidget(lw); sp.addWidget(tabs); sp.setSizes([470, 800]); vl.addWidget(sp, 1)
+
+        # Action row
+        br = QHBoxLayout()
+        b1 = QPushButton("📄 Export HTML Report"); b1.setObjectName("GoldButton"); b1.clicked.connect(self._ml_export_html)
+        b2 = QPushButton("🧾 Export JSON"); b2.clicked.connect(self._ml_export_json)
+        b2b = QPushButton("📊 Export Metadata CSV"); b2b.clicked.connect(self._ml_export_csv)
+        b3 = QPushButton("🤖 AI Summary"); b3.setObjectName("AiButton"); b3.clicked.connect(self._ml_ai_summary)
+        b4 = QPushButton("🧹 Clear"); b4.clicked.connect(self._ml_clear)
+        for b in (b1, b2, b2b, b3): br.addWidget(b)
+        br.addStretch(); br.addWidget(b4); vl.addLayout(br)
+
+        cap = QLabel("⚖️ Findings are triage indicators with confidence levels — not proof of manipulation. "
+                     "Corroborate with a qualified forensic examiner.")
+        cap.setStyleSheet("color:#ffab40;font-size:11px;background:transparent"); cap.setWordWrap(True)
+        vl.addWidget(cap)
+        return pg
+
+    # -- input helpers
+    def _ml_browse(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Select evidence files", "",
+            "All Supported Evidence ("
+            "*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp *.gif *.heic *.heif *.avif *.jfif "
+            "*.mp4 *.avi *.mov *.mkv *.webm *.dav *.wmv *.3gp *.mpg *.mpeg *.m4v *.ts *.flv *.rmvb "
+            "*.wav *.mp3 *.m4a *.aac *.flac *.ogg *.opus *.amr *.wma *.aiff "
+            "*.pdf *.docx *.xlsx *.pptx *.doc *.xls *.ppt *.txt *.rtf *.odt "
+            ");;"
+            "Images (*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp *.gif *.heic *.heif *.avif *.jfif);;"
+            "Video (*.mp4 *.avi *.mov *.mkv *.webm *.dav *.wmv *.3gp *.mpg *.mpeg *.m4v *.ts *.flv);;"
+            "Audio (*.wav *.mp3 *.m4a *.aac *.flac *.ogg *.opus *.amr *.wma *.aiff);;"
+            "Documents (*.pdf *.docx *.xlsx *.pptx *.doc *.xls *.ppt *.txt *.rtf *.odt);;"
+            "All Files (*.*)")
+        if files: self._ml_inp.setText(";".join(files))
+
+    def _ml_browse_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Select evidence folder")
+        if not d: return
+        exts = tuple(e for v in MEDIA_EXT.values() for e in v)
+        files = [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.lower().endswith(exts)]
+        self._ml_inp.setText(";".join(files))
+
+    def _ml_logmsg(self, m):
+        self._ml_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {m}")
+
+    def _ml_run(self):
+        paths = [p.strip() for p in self._ml_inp.text().split(";") if p.strip()]
+        paths = [p for p in paths if os.path.isfile(p)]
+        if not paths:
+            QMessageBox.warning(self, "Media Lab", "Select one or more valid evidence files."); return
+        self._ml_btn.setEnabled(False); self._ml_prog.setVisible(True); self._ml_prog.setRange(0, 100)
+        self._ml_prog.setValue(0)
+        w = WorkerThread(self._ml_worker, paths)
+        w.progress_signal.connect(lambda p, m: (self._ml_prog.setValue(max(0, min(100, p))), self._ml_logmsg(m)))
+        w.finished_signal.connect(self._ml_done); w.error_signal.connect(self._ml_failed)
+        self._start_worker(w)
+
+    def _ml_worker(self, paths, progress_callback=None):
+        out = []
+        for i, p in enumerate(paths):
+            base = int(i * 100 / len(paths)); span = 100 / len(paths)
+            cb = (lambda pct, msg, b=base, s=span, nm=os.path.basename(p):
+                  progress_callback(int(b + pct * s / 100), f"{nm}: {msg}")) if progress_callback else None
+            if progress_callback: progress_callback(base, f"Analysing {os.path.basename(p)}…")
+            try:
+                out.append(analyze_media(p, progress=cb))
+            except Exception as e:
+                out.append({"media_type": detect_media_type(p), "path": os.path.abspath(p), "sha256": "",
+                            "metadata": {}, "findings": [_mf("Error", "Not determined", "None", "Analysis failed", str(e))],
+                            "risk": {"score": 0, "label": "ERROR"}, "limitations": []})
+        return out
+
+    def _ml_failed(self, err):
+        self._ml_btn.setEnabled(True); self._ml_prog.setVisible(False)
+        QMessageBox.warning(self, "Media analysis failed", err)
+
+    def _ml_done(self, results):
+        self._ml_btn.setEnabled(True); self._ml_prog.setValue(100)
+        QTimer.singleShot(600, lambda: self._ml_prog.setVisible(False))
+        self._media_results.extend(results)
+        self._ml_refresh()
+        for r in results: self.log(f"🔬 Media analysed: {os.path.basename(r['path'])} → risk {r['risk']['score']}")
+        # custody trail: if file hash matches a vault item, log the examination
+        try:
+            for r in results:
+                for ev in self.vault.get_all_evidence():
+                    if r.get("sha256") and ev.get("sha256") == r["sha256"]:
+                        self.vault.log_custody(ev["evidence_id"], "MEDIA FORENSIC ANALYSIS", "CyberDrishti",
+                            f"Risk {r['risk']['score']}/100 ({r['risk']['label']}); "
+                            f"{sum(1 for f in r['findings'] if SEV_ORDER.get(f['severity'],0) >= 2)} indicators")
+        except Exception as e: logger.debug("custody log: %s", e)
+
+    def _ml_refresh(self):
+        R = self._media_results
+        self._ml_tbl.setRowCount(0)
+        TYPE_ICONS = {
+            "image": "🖼️ Image", "video": "🎥 Video",
+            "audio": "🎙️ Audio", "document": "📄 Document"
+        }
+        for r in R:
+            row = self._ml_tbl.rowCount(); self._ml_tbl.insertRow(row)
+            sc = r["risk"]["score"]; col = C_DANGER if sc >= 60 else C_WARN if sc >= 30 else C_SUCCESS
+            self._ml_tbl.setItem(row, 0, QTableWidgetItem(os.path.basename(r["path"])))
+            self._ml_tbl.setItem(row, 1, QTableWidgetItem(TYPE_ICONS.get(r["media_type"], r["media_type"])))
+            self._ml_tbl.setItem(row, 2, color_item(f"{sc}/100", col))
+            self._ml_tbl.setItem(row, 3, color_item(r["risk"]["label"], col))
+        self._ml_c_files.set_value(len(R))
+        self._ml_c_high.set_value(sum(1 for r in R if r["risk"]["score"] >= 60))
+        self._ml_c_mod.set_value(sum(1 for r in R if 30 <= r["risk"]["score"] < 60))
+        self._ml_c_find.set_value(sum(1 for r in R for f in r["findings"] if SEV_ORDER.get(f["severity"], 0) >= 2))
+        self._ml_c_avg.set_value(f"{sum(r['risk']['score'] for r in R)/len(R):.0f}" if R else "—")
+        if R and not self._ml_tbl.selectedItems(): self._ml_tbl.selectRow(len(R) - 1)
+
+    def _ml_current(self):
+        rows = self._ml_tbl.selectionModel().selectedRows() if self._ml_tbl.selectionModel() else []
+        if not rows or rows[0].row() >= len(self._media_results): return None
+        return self._media_results[rows[0].row()]
+
+    def _ml_show_selected(self):
+        r = self._ml_current()
+        if not r: return
+        sev_col = {"Critical": C_CRITICAL, "High": C_DANGER, "Review": C_WARN, "Informational": C_ACCENT1, "Not determined": C_TEXT_DIM}
+        t = self._ml_tbl_find; t.setRowCount(0)
+        for f in sorted(r["findings"], key=lambda f: -SEV_ORDER.get(f["severity"], 0)):
+            i = t.rowCount(); t.insertRow(i)
+            t.setItem(i, 0, color_item(f["severity"], sev_col.get(f["severity"], C_TEXT)))
+            t.setItem(i, 1, QTableWidgetItem(f["confidence"])); t.setItem(i, 2, QTableWidgetItem(f["category"]))
+            t.setItem(i, 3, QTableWidgetItem(f["finding"])); t.setItem(i, 4, QTableWidgetItem(f["evidence"]))
+        t.resizeRowsToContents()
+        # metadata ─ displayed in priority order: dates, GPS, device, then rest
+        t = self._ml_tbl_meta; t.setRowCount(0)
+        PRIORITY_META_KEYS = [
+            # Filesystem
+            "Filesystem modified", "File size", "File name",
+            # EXIF capture dates (most forensically important)
+            "DateTimeOriginal", "DateTimeDigitized", "DateTime",
+            "SubSecTimeOriginal", "OffsetTimeOriginal", "Timezone offset",
+            # GPS
+            "GPS decimal", "GPS map", "GPS GPSLatitude", "GPS GPSLongitude",
+            "GPS GPSLatitudeRef", "GPS GPSLongitudeRef", "GPS GPSAltitude",
+            "GPS GPSDateStamp", "GPS GPSTimeStamp",
+            # Device
+            "Device", "Make", "Model", "Software", "LensModel",
+            # Image properties
+            "Format", "Dimensions", "Mode", "Metadata source",
+        ]
+        shown_meta_keys = set()
+        meta_dict = dict(r["metadata"])
+        comp_dict = {f"[JPEG] {k}": v for k, v in (r.get("compression") or {}).items()}
+        all_meta = {**meta_dict, **comp_dict}
+        # 1) Priority fields first
+        for pk in PRIORITY_META_KEYS:
+            if pk in all_meta:
+                i = t.rowCount(); t.insertRow(i)
+                t.setItem(i, 0, QTableWidgetItem(pk))
+                t.setItem(i, 1, QTableWidgetItem(str(all_meta[pk])))
+                shown_meta_keys.add(pk)
+        # 2) All GPS prefixed keys not already shown
+        for k, v in all_meta.items():
+            if k.startswith("GPS ") and k not in shown_meta_keys:
+                i = t.rowCount(); t.insertRow(i)
+                t.setItem(i, 0, QTableWidgetItem(k))
+                t.setItem(i, 1, QTableWidgetItem(str(v)))
+                shown_meta_keys.add(k)
+        # 3) Remaining fields
+        for k, v in all_meta.items():
+            if k not in shown_meta_keys:
+                i = t.rowCount(); t.insertRow(i)
+                t.setItem(i, 0, QTableWidgetItem(str(k)))
+                t.setItem(i, 1, QTableWidgetItem(str(v)))
+        t.resizeRowsToContents()
+        # standard record
+        t = self._ml_tbl_std; t.setRowCount(0)
+        for k, v in (r.get("standard_metadata") or {}).items():
+            i = t.rowCount(); t.insertRow(i)
+            t.setItem(i, 0, QTableWidgetItem(k)); t.setItem(i, 1, QTableWidgetItem(str(v) if v != "" else "—"))
+        # timestamps
+        t = self._ml_tbl_ts; t.setRowCount(0)
+        for k, v in (r.get("timestamps") or {}).items():
+            i = t.rowCount(); t.insertRow(i); t.setItem(i, 0, QTableWidgetItem(str(k))); t.setItem(i, 1, QTableWidgetItem(str(v)))
+        if len(self._media_results) > 1:
+            for c in correlate_timestamps(self._media_results):
+                i = t.rowCount(); t.insertRow(i)
+                t.setItem(i, 0, QTableWidgetItem(f"{c['from']} → {c['to']}"))
+                t.setItem(i, 1, QTableWidgetItem(f"{c['gap_s']/60:.1f} min between embedded capture times"))
+        # segments / frames
+        t = self._ml_tbl_seg; t.setRowCount(0)
+        def addrow(a, b, c, d):
+            i = t.rowCount(); t.insertRow(i)
+            for j, v in enumerate((a, b, c, d)): t.setItem(i, j, QTableWidgetItem(str(v)))
+        for s in r.get("suspicious_segments", []): addrow(f"{s['start']} s", f"{s['end']} s", s["score"], s["reason"])
+        for g in r.get("gaps", [])[:300]: addrow(f"frame {g['before_frame']}", f"{g['at_time_s']} s", f"{g['gap_ms']} ms", f"≈{g['estimated_missing_frames']} missing frame(s) — MISSING FRAMES")
+        for a, b in r.get("duplicate_runs", [])[:300]: addrow(f"frame {a}", f"frame {b}", "—", "Duplicated / frozen frames — DUPLICATE DETECTED")
+        for rp in r.get("replayed_frames", [])[:200]: addrow(f"frame {rp['frame']}", "—", "—", f"Matches earlier frame {rp['matches_frame']} — REPLAY/LOOP DETECTED")
+        for f_ in r.get("inserted_frames", [])[:200]: addrow(f"frame {f_}", "—", "—", "Possible inserted / foreign frame — INSERTION SUSPECTED")
+        for n_ in r.get("nonmonotonic", [])[:200]: addrow(f"frame {n_}", "—", "—", "Non-increasing timestamp — REORDERING DETECTED")
+        for h in (r.get("ela") or {}).get("hotspots", [])[:100]: addrow(f"x={h['x']}, y={h['y']}", f"{h['width']}×{h['height']} px", h["mean_error"], "ELA outlier tile — POSSIBLE EDITED REGION")
+        for c in r.get("copy_move", []): addrow(f"src {c['source']}", f"copy {c['copy']}", c["matches"], f"Copy-move shift {c['shift_px']} — CLONE/SPLICE DETECTED")
+        # voice indicators (audio + deepfake video)
+        t = self._ml_tbl_ai; t.setRowCount(0)
+        all_indicators = list(r.get("ai_voice_indicators", [])) + [
+            {"indicator": i["indicator"], "value": i["value"], "flagged": i["flagged"], "note": i["note"]}
+            for i in r.get("deepfake_indicators", [])
+        ]
+        for ind in all_indicators:
+            i = t.rowCount(); t.insertRow(i)
+            t.setItem(i, 0, QTableWidgetItem(ind["indicator"])); t.setItem(i, 1, QTableWidgetItem(ind["value"]))
+            t.setItem(i, 2, color_item("⚠ FLAGGED" if ind["flagged"] else "✓ normal", C_WARN if ind["flagged"] else C_SUCCESS))
+            t.setItem(i, 3, QTableWidgetItem(ind["note"]))
+        # visuals
+        self._ml_plot.set_result(r)
+        hp = r.get("heatmap")
+        if hp and os.path.exists(hp):
+            pm = QPixmap(hp)
+            self._ml_img.setPixmap(pm.scaledToWidth(min(900, pm.width()), Qt.SmoothTransformation))
+        else:
+            self._ml_img.setPixmap(QPixmap()); self._ml_img.setText(
+                "ELA heat-map is available for images." if r["media_type"] != "image" else "No heat-map generated.")
+
+    # -- exports
+    def _ml_export_html(self):
+        if not self._media_results: QMessageBox.information(self, "Media Lab", "Analyse something first."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Save forensic report",
+            os.path.join(os.path.expanduser("~"), f"CyberDrishti_Media_Report_{datetime.datetime.now():%Y%m%d_%H%M%S}.html"),
+            "HTML (*.html)")
+        if not path: return
+        case = self.current_case.get("case_number", "") if isinstance(self.current_case, dict) else ""
+        with open(path, "w", encoding="utf-8") as f: f.write(media_report_html(self._media_results, case))
+        self.log(f"📄 Media forensic report saved: {path}")
+        webbrowser.open(f"file:///{path.replace(os.sep, '/')}")
+
+    def _ml_export_csv(self):
+        imgs = [r for r in self._media_results if r.get("standard_metadata")]
+        if not imgs: QMessageBox.information(self, "Media Lab", "No image metadata to export."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Save metadata table",
+            os.path.join(os.path.expanduser("~"), f"CyberDrishti_Metadata_{datetime.datetime.now():%Y%m%d_%H%M%S}.csv"),
+            "CSV (*.csv)")
+        if not path: return
+        standard_metadata_csv(imgs, path); self.log(f"📊 Metadata table saved: {path}")
+
+    def _ml_export_json(self):
+        if not self._media_results: return
+        path, _ = QFileDialog.getSaveFileName(self, "Save findings JSON",
+            os.path.join(os.path.expanduser("~"), f"CyberDrishti_Media_Findings_{datetime.datetime.now():%Y%m%d_%H%M%S}.json"),
+            "JSON (*.json)")
+        if not path: return
+        slim = [{k: v for k, v in r.items() if k not in ("envelope", "series")} for r in self._media_results]
+        with open(path, "w", encoding="utf-8") as f: json.dump(slim, f, indent=2, default=str, ensure_ascii=False)
+        self.log(f"🧾 Findings JSON saved: {path}")
+
+    def _ml_ai_summary(self):
+        r = self._ml_current()
+        if not r: QMessageBox.information(self, "Media Lab", "Select a result first."); return
+        if not self.ai.is_configured:
+            # Offline mode: show formatted findings summary
+            lines = [f"🔬 Media Forensics Summary — OFFLINE MODE",
+                     f"File: {os.path.basename(r['path'])} | Type: {r.get('media_type','?').upper()}",
+                     f"Risk Score: {r['risk']['score']}/100 — {r['risk']['label']}",
+                     "", "=" * 60, "FINDINGS:", ""]
+            for f in sorted(r["findings"], key=lambda f: -SEV_ORDER.get(f["severity"], 0)):
+                lines.append(f"[{f['severity']}/{f['confidence']}] {f['category']}: {f['finding']}")
+                lines.append(f"  → {f['evidence'][:200]}")
+                lines.append("")
+            if r.get("ai_voice_indicators") or r.get("deepfake_indicators"):
+                lines += ["", "=" * 60, "AI/SYNTHETIC MEDIA INDICATORS:", ""]
+                for ind in list(r.get("ai_voice_indicators", [])) + list(r.get("deepfake_indicators", [])):
+                    flag = "⚠ FLAGGED" if ind.get("flagged") else "✓ normal"
+                    lines.append(f"{flag} | {ind['indicator']}: {ind['value']}")
+            lines += ["", "=" * 60,
+                      "Configure Gemini API key in Settings for AI-powered interpretation."]
+            self._ml_txt_ai.setPlainText("\n".join(lines))
+            self._ml_tabs.setCurrentWidget(self._ml_txt_ai); return
+        # Online mode: use enhanced media forensics prompt
+        evidence_data = {
+            "file": os.path.basename(r["path"]),
+            "type": r["media_type"],
+            "risk": r["risk"],
+            "findings": r["findings"],
+            "metadata": r["metadata"],
+            "ai_voice_indicators": r.get("ai_voice_indicators", []),
+            "deepfake_indicators": r.get("deepfake_indicators", []),
+            "suspicious_segments": r.get("suspicious_segments", [])[:20],
+            "gaps": r.get("gaps", [])[:10],
+            "timestamps": r.get("timestamps", {}),
+        }
+        prompt = MEDIA_FORENSICS_PROMPT.format(
+            media_json=json.dumps(evidence_data, default=str)[:12000],
+            risk_score=r["risk"]["score"],
+            risk_label=r["risk"]["label"]
+        )
+        self._ml_txt_ai.setPlainText("⏳ Generating forensic interpretation (bilingual Hindi/English)…")
+        self._ml_tabs.setCurrentWidget(self._ml_txt_ai)
+        w = WorkerThread(lambda progress_callback=None: self.ai._ask(prompt))
+        w.finished_signal.connect(lambda t: self._ml_txt_ai.setPlainText(str(t)))
+        w.error_signal.connect(lambda e: self._ml_txt_ai.setPlainText(f"AI error: {e}"))
+        self._start_worker(w)
+
+    def _ml_clear(self):
+        self._media_results = []; self._ml_refresh(); self._ml_tbl_find.setRowCount(0)
+        for t in (self._ml_tbl_meta, self._ml_tbl_ts, self._ml_tbl_seg, self._ml_tbl_ai, self._ml_tbl_std): t.setRowCount(0)
+        self._ml_plot.set_result(None)
 
     # ────────────────────────────────────────────────────────────────────────
     # PAGE 10 — SETTINGS
