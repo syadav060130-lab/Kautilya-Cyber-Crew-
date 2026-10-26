@@ -1,0 +1,7 @@
+.cyberdrishti_settings.json
+__pycache__/
+*.pyc
+.venv/
+venv/
+evidence_vault/
+*.db

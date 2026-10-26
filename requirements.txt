@@ -1,0 +1,22 @@
+# CyberDrishti — install everything in one go:  pip install -r requirements.txt
+# --- core application
+PySide6
+numpy
+Pillow
+pandas
+openpyxl
+requests
+fpdf2
+psutil
+folium
+scapy
+google-genai
+# --- media forensics (video / audio / OCR) — these make the tool work on any PC without installing ffmpeg or Tesseract
+opencv-python-headless
+imageio-ffmpeg          # bundled ffmpeg binary (decoding, container metadata, soundtrack checks)
+miniaudio               # MP3 / FLAC / OGG / WAV decoder, no external program
+rapidocr-onnxruntime    # reads the burned-in CCTV date/time clock, no Tesseract needed
+scipy                   # faster clone-detection
+# --- document forensics
+pypdf                   # PDF metadata, edit history, text
+olefile                 # legacy .xls / .doc / .ppt metadata, macros, embedded objects
